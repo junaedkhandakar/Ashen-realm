@@ -1,0 +1,36 @@
+{
+  "name": "ashen-realm",
+  "version": "1.0.0",
+  "description": "THE LAST COMMIT — a 3D soulslike action game built with React and Babylon.js.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/junaedkhandakar/ashen-realm.git"
+  },
+  "keywords": [
+    "game",
+    "soulslike",
+    "babylonjs",
+    "react",
+    "three-d"
+  ],
+  "author": "Junaed Khandakar",
+  "license": "ISC",
+  "dependencies": {
+    "@babylonjs/core": "^9.30.0",
+    "@babylonjs/loaders": "^9.30.0",
+    "framer-motion": "^12.43.0",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.0.5",
+    "vite": "^8.2.0"
+  }
+}

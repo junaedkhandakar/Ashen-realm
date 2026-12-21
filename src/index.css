@@ -1,0 +1,30 @@
+/* ============================================================
+   Global shell for the standalone game.
+   Everything visual belongs to src/css/ashen-realm.css — this
+   file only guarantees the game viewport starts clean.
+   ============================================================ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: #05060a;
+  color: #e8ecf6;
+  font-family: 'Crimson Pro', Georgia, serif;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font: inherit;
+}

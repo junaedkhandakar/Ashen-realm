@@ -1,0 +1,76 @@
+# THE LAST COMMIT — Ashen Realm
+
+A complete 3D soulslike action game, extracted from the portfolio easter egg at
+`/ashen-realm` into its own standalone app.
+
+Defeat the fallen. Claim their Great Runes. Become the Lord.
+
+## Run it
+
+```bash
+npm install
+npm run dev       # http://localhost:5173
+npm run build     # production bundle → dist/
+npm run preview   # serve the production build
+```
+
+Requirements: a WebGL-capable browser. All audio is synthesized with the Web Audio
+API — there are no audio files.
+
+## Controls
+
+| Input | Action |
+| --- | --- |
+| `W A S D` / arrows | Move |
+| Mouse | Camera (click the canvas to capture the pointer) |
+| Left click | Light attack (3-hit combo chain) |
+| Right click (hold) | Guard; tap on impact to Parry |
+| `Shift` / `C` | Dodge roll (i-frames) |
+| `Q` / middle click | Heavy leaping slam |
+| `Space` | Jump / airborne plunge attack |
+| `Tab` | Lock-on |
+| `E` | Interact (bonfire, lore) |
+| `Y` | Kindle a nearby checkpoint |
+| `Esc` | Pause |
+
+## Structure
+
+Layers, bottom-up — each one only depends on the layers below it:
+
+```
+public/models/          # 1. ASSETS  — GLB characters, weapons, textures
+src/game/               # 2. CODE    — the simulation, no React
+├── config.js           #    every tunable value + state enums
+├── core/               #    InputManager, AudioManager, babylonKit helpers
+├── engine/             #    Engine (rAF loop, modes, dispose), SceneBuilder (world)
+├── entities/           #    Player, Husk AI, Horse, bosses, models, GLB loader
+├── systems/            #    CameraRig, CombatSystem, Bonfire, CommitQuest, VFX, terrain…
+└── ui/                 # 3. VIEW    — React menus + HUD (pure presentational)
+src/AshenRealm.jsx      # 4. CONTROLLER — screen state machine, engine bridge
+src/App.jsx             # 5. SHELL   — React root, error boundary, styles, Vite config
+```
+
+- **Assets** are served from `public/models/**` and referenced with absolute
+  `/models/...` URLs (Vite serves `public/` at the site root). Every GLB load has
+  a procedural fallback, so the game still boots if an asset is missing.
+- **Code** has zero React imports. Babylon.js is imported directly from
+  `@babylonjs/core`.
+- **View** (`src/game/ui/`) reads props only — it never touches the engine.
+- **Controller** (`src/AshenRealm.jsx`) owns the screen state machine:
+  `loading → title → intro → playing ⇄ paused / settings / controls / bonfire`,
+  plus `dead` and `victory`. It disposes the engine on unmount. Pass `onLeave`
+  to control where "Leave the Realm" goes; standalone it backs out to the title
+  screen and then `history.back()`.
+
+## Persistence
+
+| Key | Contents |
+| --- | --- |
+| `ashen-realm-settings` | volume, sensitivity, invertY, quality |
+| `ashen-realm-progress-v1` | level, runes, Great Runes, checkpoints, quest state |
+
+## Docs
+
+- `docs/gameplay.md` — bosses, mechanics, quest progression
+- `docs/babylon-port-conventions.md` — rendering-layer port rules
+- `docs/player-asset-notes.md` — character/weapon asset notes

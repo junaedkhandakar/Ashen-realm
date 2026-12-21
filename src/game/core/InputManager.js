@@ -1,0 +1,277 @@
+/* ============================================================
+   InputManager — keyboard + mouse controls.
+   Controls:
+     • Space: Jump (Press attack in air for Plunging Attack)
+     • Shift / C: Dodge Roll (with invulnerability frames)
+     • Left Click: Light Attack Combo (3-hit chain)
+     • Right Click (Hold): Shield Block / Guard (85% deflection)
+     • Right Click (Tap on impact): Shield Parry (Staggers attacker!)
+     • Q / Middle Click: Heavy Attack / Slam
+     • E: Heal with Estus
+     • Tab: Toggle Lock-on
+     • Mouse Wheel: Cycle lock-on target (locked or not)
+     • F: Read an in-world pilgrim message
+   • Y: Kindle a checkpoint bonfire (sets respawn)
+     • W A S D: Move / Strafe
+   ============================================================ */
+
+export class InputManager {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.keys = new Set();
+    this.mouseButtons = new Set();
+    this.mouseDX = 0;
+    this.mouseDY = 0;
+    this.lastClientX = null;
+    this.lastClientY = null;
+    this.isDragging = false;
+    this.locked = false;
+    this.lockOnQueued = false;
+    this.cycleQueued = 0; // mouse-wheel lock-on target cycling (+1 / -1)
+    this.checkpointQueued = false;
+    this.interactQueued = false;
+    this.mountQueued = false;
+
+    // Buffered gameplay actions
+    this._buffered = [];
+
+    this._onKeyDown = this._handleKeyDown.bind(this);
+    this._onKeyUp = this._handleKeyUp.bind(this);
+    this._onMouseMove = this._handleMouseMove.bind(this);
+    this._onMouseDown = this._handleMouseDown.bind(this);
+    this._onMouseUp = this._handleMouseUp.bind(this);
+    this._onLockChange = this._handleLockChange.bind(this);
+    this._onContextMenu = this._handleContextMenu.bind(this);
+    this._onWheel = this._handleWheel.bind(this);
+
+    window.addEventListener('keydown', this._onKeyDown);
+    window.addEventListener('keyup', this._onKeyUp);
+    window.addEventListener('mousemove', this._onMouseMove);
+    window.addEventListener('mousedown', this._onMouseDown);
+    window.addEventListener('mouseup', this._onMouseUp);
+    document.addEventListener('pointerlockchange', this._onLockChange);
+    this.canvas.addEventListener('contextmenu', this._onContextMenu);
+    window.addEventListener('contextmenu', this._onContextMenu);
+    // Wheel only used for lock-on target cycling (never scrolls — the game canvas owns the page)
+    window.addEventListener('wheel', this._onWheel, { passive: false });
+  }
+
+  _handleKeyDown(e) {
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    this.keys.add(e.code);
+
+    if (e.repeat) return;
+
+    if (e.code === 'Space') {
+      // Space is the universal Jump key
+      this._buffer('jump');
+      e.preventDefault();
+    } else if (e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.code === 'KeyC') {
+      // Shift or C is Dodge Roll
+      this._buffer('dodge');
+      e.preventDefault();
+    } else if (e.code === 'KeyQ') {
+      this._buffer('heavy');
+      e.preventDefault();
+    } else if (e.code === 'KeyE') {
+      this._buffer('heal');
+    } else if (e.code === 'Tab') {
+      this.lockOnQueued = true;
+      e.preventDefault();
+    } else if (e.code === 'KeyY') {
+      this.checkpointQueued = true;
+    } else if (e.code === 'KeyF') {
+      // Read an in-world pilgrim message (consume-once, like KeyY)
+      this.interactQueued = true;
+    } else if (e.code === 'KeyH') {
+      // Summon / dismiss the horse (consume-once, Elden Ring style)
+      this.mountQueued = true;
+    }
+  }
+
+  _handleKeyUp(e) {
+    this.keys.delete(e.code);
+  }
+
+  _handleMouseMove(e) {
+    if (this.locked) {
+      const mx = Math.max(-60, Math.min(60, e.movementX || 0));
+      const my = Math.max(-60, Math.min(60, e.movementY || 0));
+      this.mouseDX += mx;
+      this.mouseDY += my;
+    } else {
+      // Seamless fallback: If pointer lock is unsupported or denied,
+      // moving mouse across the canvas rotates camera directly!
+      if (this.lastClientX !== null) {
+        const dx = Math.max(-60, Math.min(60, e.clientX - this.lastClientX));
+        const dy = Math.max(-60, Math.min(60, e.clientY - this.lastClientY));
+        this.mouseDX += dx;
+        this.mouseDY += dy;
+      }
+      this.lastClientX = e.clientX;
+      this.lastClientY = e.clientY;
+    }
+  }
+
+  _handleMouseDown(e) {
+    this.mouseButtons.add(e.button);
+    this.isDragging = true;
+    this.lastClientX = e.clientX;
+    this.lastClientY = e.clientY;
+
+    if (e.button === 0) {
+      // Left Click: Light Attack
+      this._buffer('light');
+    } else if (e.button === 2) {
+      // Right Click: Block / Guard (tap = parry)
+      this._buffer('guard_start');
+    } else if (e.button === 1) {
+      // Middle Click: Heavy Attack or Lock-on
+      this._buffer('heavy');
+      e.preventDefault();
+    }
+  }
+
+  _handleMouseUp(e) {
+    this.mouseButtons.delete(e.button);
+    if (this.mouseButtons.size === 0) {
+      this.isDragging = false;
+    }
+    if (e.button === 2) {
+      this._buffer('guard_end');
+    }
+  }
+
+  _handleLockChange() {
+    this.locked = document.pointerLockElement === this.canvas;
+    if (this.locked) {
+      this._buffered.length = 0;
+      this.lockOnQueued = false;
+    }
+  }
+
+  _handleContextMenu(e) {
+    e.preventDefault();
+  }
+
+  _handleWheel(e) {
+    // Mouse-wheel lock-on cycling — works WITH OR WITHOUT pointer lock
+    // (the drag-fallback player needs target swap too). The queue is
+    // clamped so idle scrolling on the title screen can't bank a burst
+    // of swaps; clearDeltas() also wipes it on every mode change.
+    this.cycleQueued = Math.max(-2, Math.min(2, this.cycleQueued + (e.deltaY > 0 ? 1 : -1)));
+    // Swallow the scroll so the page never moves under the canvas.
+    e.preventDefault();
+  }
+
+  _buffer(type) {
+    this._buffered.push({ type, t: performance.now() });
+    if (this._buffered.length > 5) this._buffered.shift();
+  }
+
+  consumeBuffered() {
+    const now = performance.now();
+    while (this._buffered.length && now - this._buffered[0].t > 550) {
+      this._buffered.shift();
+    }
+    return this._buffered.length ? this._buffered.shift().type : null;
+  }
+
+  consumeLockOn() {
+    const q = this.lockOnQueued;
+    this.lockOnQueued = false;
+    return q;
+  }
+
+  /** Returns lock-on cycle direction (+1 / -1) accumulated this frame, else 0. */
+  consumeCycle() {
+    const q = this.cycleQueued;
+    this.cycleQueued = 0;
+    return q;
+  }
+
+  consumeCheckpoint() {
+    const q = this.checkpointQueued;
+    this.checkpointQueued = false;
+    return q;
+  }
+
+  consumeInteract() {
+    const q = this.interactQueued;
+    this.interactQueued = false;
+    return q;
+  }
+
+  consumeMount() {
+    const q = this.mountQueued;
+    this.mountQueued = false;
+    return q;
+  }
+
+  isGuarding() {
+    return this.mouseButtons.has(2) || this.keys.has('KeyG');
+  }
+
+  isDown(code) {
+    return this.keys.has(code);
+  }
+
+  getAxes() {
+    let x = 0;
+    let z = 0;
+    if (this.isDown('KeyW') || this.isDown('ArrowUp')) z += 1;
+    if (this.isDown('KeyS') || this.isDown('ArrowDown')) z -= 1;
+    if (this.isDown('KeyD') || this.isDown('ArrowRight')) x += 1;
+    if (this.isDown('KeyA') || this.isDown('ArrowLeft')) x -= 1;
+    return { x, z };
+  }
+
+  consumeMouseDelta() {
+    const d = { x: this.mouseDX, y: this.mouseDY };
+    this.mouseDX = 0;
+    this.mouseDY = 0;
+    return d;
+  }
+
+  clearDeltas() {
+    this.mouseDX = 0;
+    this.mouseDY = 0;
+    this.lastClientX = null;
+    this.lastClientY = null;
+    this.isDragging = false;
+    this.cycleQueued = 0;
+  }
+
+  requestPointerLock() {
+    if (!this.locked && this.canvas?.requestPointerLock) {
+      try {
+        const p = this.canvas.requestPointerLock();
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => {});
+        }
+      } catch (err) {}
+    }
+  }
+
+  releasePointerLock() {
+    if (this.locked && document.exitPointerLock) {
+      try {
+        document.exitPointerLock();
+      } catch (err) {}
+    }
+  }
+
+  dispose() {
+    window.removeEventListener('keydown', this._onKeyDown);
+    window.removeEventListener('keyup', this._onKeyUp);
+    window.removeEventListener('mousemove', this._onMouseMove);
+    window.removeEventListener('mousedown', this._onMouseDown);
+    window.removeEventListener('mouseup', this._onMouseUp);
+    document.removeEventListener('pointerlockchange', this._onLockChange);
+    this.canvas.removeEventListener('contextmenu', this._onContextMenu);
+    window.removeEventListener('contextmenu', this._onContextMenu);
+    window.removeEventListener('wheel', this._onWheel);
+    this.releasePointerLock();
+  }
+}

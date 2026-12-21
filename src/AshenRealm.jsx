@@ -53,6 +53,11 @@ const SETTINGS_KEY = 'ashen-realm-settings';
 
 const DEFAULT_SETTINGS = {
   masterVolume: 0.7,
+  musicVolume: 0.8,
+  sfxVolume: 1,
+  ambienceVolume: 0.7,
+  uiVolume: 1,
+  reverb: 0.5,
   sensitivity: 1.0,
   invertY: false,
   quality: 'high',
@@ -127,6 +132,9 @@ const AshenRealm = ({ onLeave }) => {
     }
 
     const handleGameEvent = (name, data) => {
+      // Audio bridge first: AudioManager maps engine events to stingers and
+      // adaptive-music cues, deduped against the Engine's direct calls.
+      engineRef.current?.audio?.handleEvent(name);
       if (name === 'playerDeath') {
         engineRef.current?.input?.releasePointerLock();
         tutorialMsgRef.current = null;

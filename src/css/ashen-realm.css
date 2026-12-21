@@ -1,0 +1,894 @@
+/* ============================================================
+   THE LAST COMMIT — game UI.
+   Dark gothic identity: Cinzel display serif, obsidian
+   glass panels, sapphire ember accents.
+   ============================================================ */
+
+:root {
+  --ash-bg: rgba(5, 6, 10, 0.82);
+  --ash-border: rgba(120, 140, 190, 0.22);
+  --ash-accent: #7d92c4;
+  --ash-accent-bright: #a8c0ff;
+  --ash-danger: #a12222;
+  --ash-font-display: 'Cinzel', 'Times New Roman', serif;
+  --ash-font-body: 'Crimson Pro', Georgia, serif;
+}
+
+/* ---------- Root layout ---------- */
+
+.ash-realm {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  background: #05060a;
+  overflow: hidden;
+}
+
+.ash-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: crosshair;
+}
+
+/* Cinematic vignette over the 3D scene */
+.ash-vignette {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse at center,
+    transparent 52%,
+    rgba(0, 0, 0, 0.42) 88%,
+    rgba(0, 0, 0, 0.72) 100%
+  );
+}
+
+/* ---------- Screens ---------- */
+
+.ash-screen {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 34px;
+  padding: 24px;
+  text-align: center;
+  background: rgba(4, 5, 9, 0.55);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  animation: ash-fade-in 0.5s ease both;
+}
+
+.ash-screen-dim {
+  background: rgba(3, 4, 7, 0.72);
+}
+
+@keyframes ash-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* ---------- Logo ---------- */
+
+.ash-logo {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.ash-logo-rune {
+  font-size: 2rem;
+  color: var(--ash-accent-bright);
+  text-shadow: 0 0 18px rgba(122, 152, 196, 0.8);
+  animation: ash-rune-pulse 3.2s ease-in-out infinite;
+}
+
+@keyframes ash-rune-pulse {
+  0%, 100% { opacity: 0.75; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.08); }
+}
+
+.ash-logo-title {
+  font-family: var(--ash-font-display);
+  font-size: clamp(2.2rem, 6vw, 4.2rem);
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  color: #e8ecf6;
+  text-shadow:
+    0 0 30px rgba(122, 152, 196, 0.45),
+    0 2px 0 rgba(0, 0, 0, 0.8);
+  margin: 0;
+}
+
+.ash-logo-sub {
+  font-family: var(--ash-font-body);
+  font-size: clamp(0.7rem, 1.4vw, 0.95rem);
+  letter-spacing: 0.42em;
+  color: var(--ash-accent);
+  margin: 0;
+}
+
+/* ---------- Menu buttons ---------- */
+
+.ash-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 300px;
+}
+
+.ash-btn {
+  font-family: var(--ash-font-display);
+  font-size: 0.95rem;
+  letter-spacing: 0.18em;
+  padding: 14px 34px;
+  min-height: 48px;
+  color: var(--ash-accent-bright);
+  background: rgba(10, 13, 22, 0.75);
+  border: 1px solid var(--ash-border);
+  border-radius: 2px;
+  cursor: pointer;
+  transition: all 0.22s ease;
+  text-transform: uppercase;
+}
+
+.ash-btn:hover,
+.ash-btn:focus-visible {
+  background: rgba(30, 38, 58, 0.85);
+  border-color: var(--ash-accent);
+  color: #ffffff;
+  box-shadow: 0 0 22px rgba(122, 152, 196, 0.25), inset 0 0 12px rgba(122, 152, 196, 0.08);
+  transform: translateY(-1px);
+  outline: none;
+}
+
+.ash-btn-primary {
+  background: rgba(40, 52, 80, 0.85);
+  border-color: var(--ash-accent);
+  color: #ffffff;
+}
+
+.ash-btn:active {
+  transform: translateY(1px);
+}
+
+.ash-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.ash-btn:disabled:hover {
+  background: rgba(30, 38, 58, 0.6);
+  border-color: var(--ash-border);
+  box-shadow: none;
+}
+
+/* ---------- Panels ---------- */
+
+.ash-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 22px;
+  padding: 36px 44px;
+  background: var(--ash-bg);
+  border: 1px solid var(--ash-border);
+  border-radius: 4px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+  max-width: 560px;
+  width: 100%;
+}
+
+.ash-panel-wide {
+  max-width: 640px;
+}
+
+.ash-panel-title {
+  font-family: var(--ash-font-display);
+  font-size: 1.5rem;
+  letter-spacing: 0.3em;
+  color: #e8ecf6;
+  margin: 0;
+}
+
+.ash-panel-text {
+  font-family: var(--ash-font-body);
+  font-size: 1.05rem;
+  line-height: 1.6;
+  color: #b8c0d4;
+  margin: 0;
+}
+
+/* ---------- Bonfire (rest + level up) ---------- */
+
+.ash-bonfire-sub {
+  font-family: var(--ash-font-body);
+  font-style: italic;
+  font-size: 1rem;
+  color: #98a2ba;
+  margin: 0;
+  text-align: center;
+}
+
+.ash-bonfire-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  padding: 18px 22px;
+  background: rgba(8, 10, 16, 0.6);
+  border: 1px solid rgba(120, 140, 190, 0.18);
+  border-radius: 3px;
+}
+
+.ash-bonfire-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-family: var(--ash-font-body);
+  font-size: 1rem;
+  color: #b8c0d4;
+}
+
+.ash-bonfire-row strong {
+  font-family: var(--ash-font-display);
+  letter-spacing: 0.08em;
+  color: #e8c26a;
+}
+
+.ash-bonfire-gains {
+  font-family: var(--ash-font-body);
+  font-size: 0.92rem;
+  line-height: 1.5;
+  color: #8fa0c4;
+  margin: 4px 0 0;
+  text-align: center;
+}
+
+/* ---------- Loading ---------- */
+
+.ash-loading-bar {
+  width: min(360px, 70vw);
+  height: 3px;
+  background: rgba(122, 152, 196, 0.15);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.ash-loading-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--ash-accent), var(--ash-accent-bright));
+  box-shadow: 0 0 12px rgba(122, 152, 196, 0.8);
+  transition: width 0.25s ease;
+}
+
+.ash-loading-text {
+  font-family: var(--ash-font-body);
+  font-size: 0.8rem;
+  letter-spacing: 0.3em;
+  color: var(--ash-accent);
+  margin: 0;
+}
+
+.ash-title-hint {
+  font-family: var(--ash-font-body);
+  font-size: 0.95rem;
+  line-height: 1.7;
+  color: #8a94ac;
+  max-width: 420px;
+  margin: 0;
+}
+
+/* ---------- Settings ---------- */
+
+.ash-setting {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  font-family: var(--ash-font-body);
+  font-size: 1rem;
+  color: #c4ccdd;
+}
+
+.ash-setting span {
+  flex: 0 0 150px;
+  text-align: right;
+}
+
+.ash-setting em {
+  flex: 0 0 48px;
+  font-style: normal;
+  font-family: var(--ash-font-body);
+  color: var(--ash-accent-bright);
+}
+
+.ash-setting input[type='range'] {
+  flex: 1;
+  accent-color: var(--ash-accent);
+  height: 24px;
+  cursor: pointer;
+}
+
+.ash-setting input[type='checkbox'] {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--ash-accent);
+  cursor: pointer;
+}
+
+.ash-setting-row {
+  justify-content: space-between;
+}
+
+.ash-segmented {
+  display: flex;
+  gap: 8px;
+}
+
+.ash-seg {
+  font-family: var(--ash-font-body);
+  font-size: 0.9rem;
+  padding: 8px 22px;
+  min-height: 40px;
+  background: transparent;
+  border: 1px solid var(--ash-border);
+  color: #8a94ac;
+  cursor: pointer;
+  border-radius: 2px;
+  transition: all 0.2s ease;
+}
+
+.ash-seg-active,
+.ash-seg:hover {
+  border-color: var(--ash-accent);
+  color: #ffffff;
+  background: rgba(30, 38, 58, 0.6);
+}
+
+/* ---------- Controls list ---------- */
+
+.ash-controls-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.ash-control-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  font-family: var(--ash-font-body);
+  font-size: 1rem;
+  color: #c4ccdd;
+  text-align: left;
+}
+
+.ash-key {
+  flex: 0 0 130px;
+  font-family: var(--ash-font-body);
+  font-size: 0.82rem;
+  letter-spacing: 0.06em;
+  text-align: center;
+  padding: 7px 10px;
+  background: rgba(122, 152, 196, 0.08);
+  border: 1px solid var(--ash-border);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  color: var(--ash-accent-bright);
+}
+
+/* ---------- Death / Victory ---------- */
+
+.ash-screen-you-died {
+  background: radial-gradient(ellipse at center, rgba(30, 3, 3, 0.55), rgba(3, 2, 2, 0.9) 90%);
+}
+
+.ash-you-died {
+  font-family: var(--ash-font-display);
+  font-size: clamp(3rem, 9vw, 6.5rem);
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  color: #a12222;
+  text-shadow: 0 0 40px rgba(161, 34, 34, 0.6);
+  margin: 0;
+  animation: ash-you-died-in 2.4s ease both;
+}
+
+@keyframes ash-you-died-in {
+  0% { opacity: 0; transform: scale(0.94); filter: blur(6px); }
+  100% { opacity: 1; transform: scale(1); filter: blur(0); }
+}
+
+.ash-screen-victory {
+  background: radial-gradient(ellipse at center, rgba(20, 30, 50, 0.5), rgba(3, 4, 7, 0.9) 90%);
+}
+
+.ash-victory-title {
+  font-family: var(--ash-font-display);
+  font-size: clamp(1.6rem, 4.5vw, 3rem);
+  letter-spacing: 0.24em;
+  color: #d8e2f5;
+  text-shadow: 0 0 34px rgba(122, 152, 196, 0.7);
+  margin: 0;
+  animation: ash-fade-in 2s ease both;
+}
+
+.ash-victory-text {
+  font-family: var(--ash-font-body);
+  font-size: 1.1rem;
+  line-height: 1.7;
+  color: #b8c0d4;
+  max-width: 520px;
+  margin: 0;
+}
+
+.ash-menu-row {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+/* ---------- In-game HUD ---------- */
+
+.ash-hud {
+  position: absolute;
+  left: 28px;
+  bottom: calc(32px + env(safe-area-inset-bottom, 0px));
+  pointer-events: none;
+  z-index: 5;
+}
+
+.ash-hud-vitals {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ash-bar {
+  width: min(300px, 34vw);
+  height: 10px;
+  background: rgba(5, 6, 10, 0.78);
+  border: 1px solid rgba(120, 140, 190, 0.28);
+  border-radius: 2px;
+  overflow: hidden;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+}
+
+.ash-bar-stamina {
+  height: 8px;
+  width: min(260px, 30vw);
+}
+
+.ash-bar-fill {
+  height: 100%;
+  transition: width 0.12s linear;
+}
+
+.ash-fill-health {
+  background: linear-gradient(180deg, #e8c26a, #b8862e);
+  box-shadow: 0 0 10px rgba(232, 194, 106, 0.5);
+}
+
+.ash-fill-stamina {
+  background: linear-gradient(180deg, #6abe7c, #3d8a4e);
+  box-shadow: 0 0 8px rgba(106, 190, 124, 0.4);
+}
+
+.ash-estus {
+  display: flex;
+  gap: 7px;
+  margin-top: 3px;
+  margin-left: 2px;
+}
+
+.ash-estus-charge {
+  width: 13px;
+  height: 13px;
+  transform: rotate(45deg);
+  background: rgba(20, 14, 10, 0.8);
+  border: 1px solid rgba(232, 150, 60, 0.35);
+  border-radius: 2px;
+  transition: all 0.2s ease;
+}
+
+.ash-estus-full {
+  background: linear-gradient(135deg, #ff9a3c, #c2521a);
+  border-color: #ffb066;
+  box-shadow: 0 0 10px rgba(255, 154, 60, 0.55);
+}
+
+/* ---- Runes + level (souls currency) ---- */
+.ash-runes {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 4px;
+  margin-left: 2px;
+  font-family: 'Cinzel', 'Times New Roman', serif;
+  letter-spacing: 0.06em;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+.ash-runes-level {
+  font-size: 12px;
+  font-weight: 700;
+  color: #dfe6ff;
+}
+
+.ash-runes-count {
+  font-size: 12px;
+  font-weight: 700;
+  color: #e8c26a;
+}
+
+.ash-runes-cost {
+  font-size: 10px;
+  color: rgba(190, 200, 220, 0.6);
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.ash-hud-iframes .ash-bar-health {
+  border-color: rgba(168, 192, 255, 0.8);
+  box-shadow: 0 0 14px rgba(168, 192, 255, 0.35);
+}
+
+/* ---------- Boss health bar ---------- */
+
+.ash-boss-bar {
+  position: absolute;
+  top: calc(26px + env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(620px, 72vw);
+  pointer-events: none;
+  z-index: 5;
+  animation: ash-boss-in 1.2s ease both;
+}
+
+@keyframes ash-boss-in {
+  from { opacity: 0; transform: translateX(-50%) translateY(-14px); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+
+.ash-boss-name {
+  font-family: var(--ash-font-display);
+  font-size: clamp(0.85rem, 1.6vw, 1.1rem);
+  font-weight: 600;
+  letter-spacing: 0.34em;
+  text-align: center;
+  color: #d8dcea;
+  text-shadow: 0 0 18px rgba(122, 152, 196, 0.6), 0 2px 2px rgba(0, 0, 0, 0.9);
+  margin-bottom: 8px;
+}
+
+.ash-boss-track {
+  height: 12px;
+  background: rgba(5, 6, 10, 0.8);
+  border: 1px solid rgba(120, 140, 190, 0.35);
+  border-radius: 2px;
+  overflow: hidden;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
+}
+
+.ash-boss-fill {
+  height: 100%;
+  background: linear-gradient(180deg, #b8c8e8, #6a7ca8);
+  box-shadow: 0 0 12px rgba(122, 152, 196, 0.6);
+  transition: width 0.15s linear;
+}
+
+.ash-boss-phase2 {
+  background: linear-gradient(180deg, #e86a5a, #a82e2e);
+  box-shadow: 0 0 14px rgba(220, 80, 60, 0.7);
+}
+
+/* ---------- Victory secret ending ---------- */
+
+.ash-victory-secret {
+  max-width: 560px;
+  padding: 22px 30px;
+  background: rgba(8, 10, 16, 0.85);
+  border: 1px solid rgba(232, 150, 60, 0.3);
+  border-radius: 4px;
+  box-shadow: 0 0 40px rgba(255, 154, 60, 0.12);
+  animation: ash-fade-in 2.2s ease both;
+}
+
+.ash-victory-secret p {
+  font-family: var(--ash-font-body);
+  font-size: 1.02rem;
+  line-height: 1.7;
+  color: #b8c0d4;
+  margin: 0 0 8px;
+}
+
+.ash-victory-secret-line {
+  font-size: 1.15rem !important;
+  color: #e8d8b8 !important;
+  letter-spacing: 0.04em;
+}
+
+.ash-victory-secret-sign {
+  text-align: right;
+  font-style: italic;
+  color: #8a94ac !important;
+  margin-bottom: 0 !important;
+}
+
+/* ---------- Toast (bonfire rest, etc.) ---------- */
+
+.ash-toast {
+  position: absolute;
+  bottom: 110px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 26px;
+  background: rgba(10, 12, 18, 0.88);
+  border: 1px solid rgba(232, 150, 60, 0.4);
+  border-radius: 3px;
+  box-shadow: 0 0 24px rgba(255, 154, 60, 0.18);
+  font-family: var(--ash-font-body);
+  font-size: 0.95rem;
+  letter-spacing: 0.06em;
+  color: #e8d8b8;
+  pointer-events: none;
+  z-index: 6;
+  animation: ash-toast-in 0.4s ease both;
+  white-space: nowrap;
+}
+
+.ash-toast-rune {
+  color: #ff9a3c;
+  text-shadow: 0 0 10px rgba(255, 154, 60, 0.7);
+}
+
+@keyframes ash-toast-in {
+  from { opacity: 0; transform: translateX(-50%) translateY(10px); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+
+/* ---------- In-game hints & portal ---------- */
+
+.ash-playing-hint {
+  position: absolute;
+  bottom: 42px;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  animation: ash-hint-fade 5s ease both;
+}
+
+.ash-playing-hint p {
+  font-family: var(--ash-font-body);
+  font-size: 0.78rem;
+  letter-spacing: 0.32em;
+  color: rgba(168, 192, 255, 0.55);
+  margin: 0;
+}
+
+@keyframes ash-hint-fade {
+  0% { opacity: 0; }
+  15% { opacity: 1; }
+  75% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+.ash-leave-portal {
+  position: absolute;
+  right: 24px;
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  z-index: 10;
+  font-family: var(--ash-font-body);
+  font-size: 0.85rem;
+  letter-spacing: 0.08em;
+  padding: 10px 18px;
+  min-height: 44px;
+  color: #8a94ac;
+  background: rgba(8, 10, 16, 0.7);
+  border: 1px solid var(--ash-border);
+  border-radius: 3px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.ash-leave-portal:hover {
+  color: #ffffff;
+  border-color: var(--ash-accent);
+}
+
+/* ---------- Intro cinematic ---------- */
+
+.ash-intro {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: #000;
+  animation: ash-fade-in 0.6s ease both;
+}
+
+.ash-intro-lines {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 6em;
+  max-width: 52rem;
+  text-align: center;
+}
+
+.ash-intro-line {
+  font-family: var(--ash-font-body);
+  font-size: clamp(1.05rem, 2.6vw, 1.55rem);
+  line-height: 1.75;
+  letter-spacing: 0.05em;
+  color: #dcd8ce; /* ≥ 12:1 on black — WCAG AAA */
+  margin: 0;
+}
+
+.ash-intro-title {
+  font-family: var(--ash-font-display);
+  font-size: clamp(1.8rem, 5vw, 3.2rem);
+  letter-spacing: 0.24em;
+  color: #e8ecf6;
+  margin: 0;
+  text-shadow: 0 0 26px rgba(122, 152, 196, 0.4);
+  animation: ash-fade-in 0.8s ease both;
+}
+
+.ash-intro-skip {
+  position: absolute;
+  right: 28px;
+  bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  font-family: var(--ash-font-display);
+  font-size: 0.82rem;
+  letter-spacing: 0.2em;
+  padding: 10px 20px;
+  min-height: 44px;
+  color: #b6bed0; /* AA on the black backdrop */
+  background: rgba(10, 12, 18, 0.6);
+  border: 1px solid rgba(140, 156, 190, 0.35);
+  border-radius: 3px;
+  cursor: pointer;
+  transition: color 0.2s ease, border-color 0.2s ease;
+}
+
+.ash-intro-skip:hover,
+.ash-intro-skip:focus-visible {
+  color: #ffffff;
+  border-color: var(--ash-accent);
+}
+
+/* ---------- In-world pilgrim messages ---------- */
+
+.ash-tutorial-hint {
+  position: absolute;
+  bottom: 170px; /* clears the toast pill (110px + ~44px tall) */
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 10px 22px;
+  background: rgba(10, 12, 18, 0.85);
+  border: 1px solid rgba(217, 185, 106, 0.45);
+  border-radius: 3px;
+  font-family: var(--ash-font-body);
+  font-size: 0.92rem;
+  letter-spacing: 0.08em;
+  color: #e6dcc2; /* AA on the dark pill */
+  pointer-events: none;
+  z-index: 6;
+  animation: ash-toast-in 0.3s ease both;
+}
+
+.ash-tutorial-key {
+  font-family: var(--ash-font-body);
+  font-weight: 600;
+  color: #f2e6bf;
+  background: none;
+  border: none;
+}
+
+.ash-tutorial-wrap {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  pointer-events: none; /* clicks pass through to the canvas */
+  z-index: 7;
+}
+
+.ash-tutorial-panel {
+  pointer-events: auto;
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  max-width: 34rem;
+  padding: 26px 30px;
+  text-align: left;
+  /* aged parchment */
+  background: linear-gradient(160deg, #d9c9a3 0%, #cbb98f 60%, #bda87e 100%);
+  border: 1px solid #8a774f;
+  border-radius: 4px;
+  box-shadow:
+    0 10px 40px rgba(0, 0, 0, 0.6),
+    inset 0 0 40px rgba(120, 90, 40, 0.25);
+  animation: ash-fade-in 0.25s ease both;
+}
+
+.ash-tutorial-rune {
+  color: #59471f;
+  font-size: 1.2rem;
+  line-height: 1.4;
+}
+
+.ash-tutorial-text {
+  font-family: var(--ash-font-body);
+  font-size: 1.05rem;
+  line-height: 1.6;
+  letter-spacing: 0.03em;
+  color: #241b10; /* near-black on parchment — AAA */
+  margin: 0;
+}
+
+/* ---------- Responsive ---------- */
+
+@media (max-width: 640px) {
+  .ash-panel {
+    padding: 26px 22px;
+  }
+
+  .ash-menu {
+    min-width: 260px;
+  }
+
+  .ash-setting span {
+    flex-basis: 110px;
+    font-size: 0.9rem;
+  }
+
+  .ash-key {
+    flex-basis: 100px;
+  }
+
+  .ash-control-row {
+    font-size: 0.9rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ash-screen,
+  .ash-you-died,
+  .ash-victory-title,
+  .ash-logo-rune,
+  .ash-playing-hint,
+  .ash-intro,
+  .ash-intro-title,
+  .ash-tutorial-panel,
+  .ash-tutorial-hint {
+    animation: none;
+  }
+
+  .ash-btn,
+  .ash-leave-portal,
+  .ash-loading-fill,
+  .ash-intro-skip {
+    transition: none;
+  }
+}

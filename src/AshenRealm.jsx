@@ -1,0 +1,514 @@
+/* ============================================================
+   THE LAST COMMIT — controller layer.
+   Owns the screen state machine (loading → title → playing
+   ⇄ paused/settings/controls) and bridges React menus to
+   the AshenEngine (Babylon.js). The engine is fully disposed
+   when the component unmounts.
+   ============================================================ */
+
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AshenEngine } from './game/engine/Engine.js';
+import {
+  GameTitleScreen,
+  GamePauseMenu,
+  GameBonfireMenu,
+  GameSettings,
+  GameControls,
+  GameLoading,
+  GameError,
+  GameVignette,
+  GameDeathScreen,
+  GameVictoryScreen,
+  GameIntroCinema,
+  GameTutorialPanel,
+} from './game/ui/GameMenus.jsx';
+import { GameHUD, GameBossBar } from './game/ui/GameHUD.jsx';
+
+/* ---- Game-only display fonts (Cinzel + Crimson Pro).
+   Kept out of the initial index.html load so the portfolio
+   never pays for them; injected exactly once when this
+   route mounts. ---- */
+const GAME_FONT_HREF =
+  'https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Crimson+Pro:ital,wght@0,400;0,500;0,600;1,400&display=swap';
+
+function ensureGameFonts() {
+  if (document.querySelector(`link[href="${GAME_FONT_HREF}"]`)) return;
+  const link = document.createElement('link');
+  link.rel = 'stylesheet';
+  link.href = GAME_FONT_HREF;
+  document.head.appendChild(link);
+}
+
+/* ---- Souls-style prologue (exact lore lines) ---- */
+const INTRO_LINES = [
+  'This was a great world, once.',
+  'Then the sky split — and the Entities came. Without number. Without end.',
+  'The dead clawed free of their graves. The living wore the infection like a second skin.',
+  "Even the kingdom's lords fell to the corruption — their Great Runes wrenched loose and scattered across the fallen land.",
+  'You are the Tarnished — last of the unbound.',
+  'Defeat the fallen. Claim their Great Runes. And you shall become the Lord.',
+];
+
+const SETTINGS_KEY = 'ashen-realm-settings';
+
+const DEFAULT_SETTINGS = {
+  masterVolume: 0.7,
+  sensitivity: 1.0,
+  invertY: false,
+  quality: 'high',
+};
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (raw) return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+  } catch (e) { /* corrupted prefs — fall through */ }
+  return DEFAULT_SETTINGS;
+}
+
+function isWebGLAvailable() {
+  try {
+    const c = document.createElement('canvas');
+    return !!(window.WebGLRenderingContext && (c.getContext('webgl2') || c.getContext('webgl')));
+  } catch (e) {
+    return false;
+  }
+}
+
+/* `onLeave` lets a host app decide where "leave the realm" goes.
+   Standalone, it falls back to history.back() when possible. */
+const AshenRealm = ({ onLeave }) => {
+  const canvasRef = useRef(null);
+  const engineRef = useRef(null);
+  const screenRef = useRef('loading');
+  const wasLockedRef = useRef(false);
+
+  const [screen, setScreen] = useState('loading');
+  const [progress, setProgress] = useState(0);
+  const [settings, setSettings] = useState(loadSettings);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [hud, setHud] = useState(null);
+  const [invulnerable, setInvulnerable] = useState(false);
+  const [toast, setToast] = useState('');
+  const [boss, setBoss] = useState(null);
+  const [quest, setQuest] = useState(null);
+  const [tutorialHint, setTutorialHint] = useState(null);   // interact key label
+  const [tutorialMsg, setTutorialMsg] = useState(null);     // open reading panel
+  const tutorialMsgRef = useRef(null);
+  const toastTimerRef = useRef(null);
+  // which screen to return to after settings/controls
+  const [menuReturn, setMenuReturn] = useState('title');
+  // bonfire level-up menu snapshot (level / runes / next cost)
+  const [bonfireInfo, setBonfireInfo] = useState(null);
+
+  const setScreenBoth = useCallback((next) => {
+    screenRef.current = next;
+    setScreen(next);
+  }, []);
+
+  /* ---- Lazy-load the game-only fonts on mount ---- */
+  useEffect(() => {
+    ensureGameFonts();
+  }, []);
+
+  /* ---- Document title (standalone: no router to own it) ---- */
+  useEffect(() => {
+    const prev = document.title;
+    document.title = 'THE LAST COMMIT';
+    return () => { document.title = prev; };
+  }, []);
+
+  /* ---- Engine lifecycle ---- */
+  useEffect(() => {
+    if (!isWebGLAvailable()) {
+      setErrorMsg('WebGL is not available in this browser. The Ashen Realm requires a WebGL-capable browser.');
+      setScreenBoth('error');
+      return undefined;
+    }
+
+    const handleGameEvent = (name, data) => {
+      if (name === 'playerDeath') {
+        engineRef.current?.input?.releasePointerLock();
+        tutorialMsgRef.current = null;
+        setTutorialMsg(null);
+        setScreenBoth('dead');
+      } else if (name === 'bonfireRest') {
+        setToast('The flame is kindled — health and estus restored');
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToast(''), 3200);
+      } else if (name === 'arenaSealed') {
+        setToast('✠ THE ARENA SEALS — DEFEAT THE GUARDIAN TO ESCAPE');
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToast(''), 4500);
+      } else if (name === 'checkpointNear') {
+        setToast('Bonfire — press Y to kindle a checkpoint (respawn here)');
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToast(''), 3600);
+      } else if (name === 'checkpointSet') {
+        setToast('✠ CHECKPOINT KINDLED — YOU WILL RISE HERE');
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToast(''), 3600);
+      } else if (name === 'levelUp') {
+        const { level } = data || {};
+        setToast(`✠ LEVEL UP — You are now Level ${level} (HP, stamina & attack increased)`);
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToast(''), 4200);
+      } else if (name === 'commitCollected') {
+        const { commit, count, total } = data || {};
+        setToast(`✠ [GREAT RUNES ${count}/${total}] ${commit?.name || 'Great Rune'} — ${commit?.perk || ''}`);
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToast(''), 4500);
+      } else if (name === 'gateUnsealed') {
+        setToast('✠ ALL GREAT RUNES ARE YOURS — THE SANCTUM FOG GATE IS UNSEALED!');
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToast(''), 5500);
+      } else if (name === 'tutorialNear') {
+        setTutorialHint(data?.key ?? null);
+      } else if (name === 'tutorialRead') {
+        // The interact key toggles the reading panel
+        const next = tutorialMsgRef.current ? null : (data?.text ?? null);
+        tutorialMsgRef.current = next;
+        setTutorialMsg(next);
+      } else if (name === 'bossSlain') {
+        const { name: bName, perk } = data || {};
+        setToast(`✠ ${bName} SLAIN — ${perk}`);
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToast(''), 5000);
+      } else if (name === 'bonfireMenu') {
+        // Sit at the bonfire: open the level-up menu. Set the screen BEFORE
+        // releasing pointer lock so the auto-pause handler (which only acts
+        // during 'playing') doesn't steal it to 'paused'.
+        setBonfireInfo(data);
+        setScreenBoth('bonfire');
+        engineRef.current?.pause();
+        engineRef.current?.input?.releasePointerLock();
+      } else if (name === 'victory') {
+        engineRef.current?.input?.releasePointerLock();
+        setScreenBoth('victory');
+      }
+    };
+
+    let cancelled = false; // StrictMode/HMR re-mounts: never touch state late
+    const engine = new AshenEngine(canvasRef.current, { onEvent: handleGameEvent });
+    engineRef.current = engine;
+    if (import.meta.env.DEV) window.__ashen = engine; // dev-only test handle
+
+    engine
+      .init((p) => setProgress(p))
+      .then(() => {
+        if (cancelled) return;
+        engine.updateSettings(loadSettings());
+        engine.start();
+        setScreenBoth('title');
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.error('[AshenRealm] engine init failed:', err);
+        setErrorMsg(err?.message || 'The realm could not be initialized.');
+        setScreenBoth('error');
+      });
+
+    return () => {
+      cancelled = true;
+      engine.dispose();
+      engineRef.current = null;
+      if (import.meta.env.DEV) delete window.__ashen;
+    };
+  }, [setScreenBoth]);
+
+  /* ---- Settings persistence + engine sync ---- */
+  useEffect(() => {
+    engineRef.current?.updateSettings(settings);
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    } catch (e) { /* private mode */ }
+  }, [settings]);
+
+  /* ---- Resize ---- */
+  useEffect(() => {
+    const onResize = () => engineRef.current?.onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  /* ---- HUD vitals polling while playing ---- */
+  useEffect(() => {
+    if (screen !== 'playing') {
+      setHud(null);
+      setInvulnerable(false);
+      // Tutorial hint state is kept: .ash-tutorial-hint only renders
+      // while playing, and the engine reconciles it on the next frame.
+      return undefined;
+    }
+    const poll = () => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      setHud(engine.getHudState());
+      setInvulnerable(engine.isPlayerInvulnerable());
+      setBoss(engine.getBossState());
+      setQuest(engine.getQuestState());
+    };
+    poll();
+    const id = setInterval(poll, 100);
+    return () => clearInterval(id);
+  }, [screen]);
+
+  /* ---- Pointer-lock lost while playing → auto-pause ---- */
+  useEffect(() => {
+    const onChange = () => {
+      const locked = document.pointerLockElement === canvasRef.current;
+      if (wasLockedRef.current && !locked && screenRef.current === 'playing') {
+        engineRef.current?.pause();
+        setScreenBoth('paused');
+      }
+      wasLockedRef.current = locked;
+    };
+    document.addEventListener('pointerlockchange', onChange);
+    return () => document.removeEventListener('pointerlockchange', onChange);
+  }, [setScreenBoth]);
+
+  /* ---- Leave: stop everything, hand control back to the host ---- */
+  const leave = useCallback(() => {
+    const engine = engineRef.current;
+    if (engine) {
+      engine.exitToTitle();
+      engine.pause();
+    }
+    if (onLeave) return onLeave();
+    // Standalone: first back out of gameplay to the title screen,
+    // then leave the page if there is anywhere to go.
+    if (screenRef.current !== 'title') {
+      setScreenBoth('title');
+      return undefined;
+    }
+    if (window.history.length > 1) window.history.back();
+    return undefined;
+  }, [onLeave, setScreenBoth]);
+
+  /* ---- Leave from a failed boot: there is no title to return to ---- */
+  const leaveError = useCallback(() => {
+    if (onLeave) return onLeave();
+    if (window.history.length > 1) window.history.back();
+    return undefined;
+  }, [onLeave]);
+
+  /* ---- Title actions ---- */
+  // BEGIN THE PILGRIMAGE plays the prologue first, then startGame runs.
+  const beginIntro = useCallback(() => {
+    document.activeElement?.blur?.();
+    engineRef.current?.audio?.ensure();
+    setScreenBoth('intro');
+  }, [setScreenBoth]);
+
+  const startGame = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    // Drop focus from the clicked button so Space/Enter
+    // can't re-trigger it during gameplay.
+    document.activeElement?.blur?.();
+    engine.audio.ensure();
+    engine.audio.startAmbience();
+    if (!engine.enterGame()) return; // world still streaming in
+    setScreenBoth('playing');
+    // Pointer lock requires a user gesture — this click qualifies.
+    engine.input?.requestPointerLock();
+  }, [setScreenBoth]);
+
+  /* ---- Pause actions ---- */
+  const pauseGame = useCallback(() => {
+    engineRef.current?.pause();
+    engineRef.current?.input?.releasePointerLock();
+    tutorialMsgRef.current = null;
+    setTutorialMsg(null);
+    setScreenBoth('paused');
+  }, [setScreenBoth]);
+
+  const resumeGame = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    document.activeElement?.blur?.();
+    engine.resume();
+    setScreenBoth('playing');
+    engine.input?.requestPointerLock();
+  }, [setScreenBoth]);
+
+  /* ---- Bonfire: level-up menu ---- */
+  const leaveBonfire = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    document.activeElement?.blur?.();
+    engine.resume();
+    setScreenBoth('playing');
+    engine.input?.requestPointerLock();
+  }, [setScreenBoth]);
+
+  const doLevelUp = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setBonfireInfo(engine.tryLevelUp());
+  }, []);
+
+  /* ---- Death: return to the bonfire (checkpoint reset) ---- */
+  const respawn = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    document.activeElement?.blur?.();
+    if (!engine.enterGame()) return; // resets player, camera, and vitals
+    setScreenBoth('playing');
+    engine.input?.requestPointerLock();
+  }, [setScreenBoth]);
+
+  /* ---- Victory: begin the pilgrimage again ---- */
+  const restartGame = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    document.activeElement?.blur?.();
+    if (!engine.enterGame({ fresh: true })) return; // New Game: wipe the save
+    setScreenBoth('playing');
+    engine.input?.requestPointerLock();
+  }, [setScreenBoth]);
+
+  /* ---- Sub-menu navigation ---- */
+  const openSettings = useCallback((from) => {
+    setMenuReturn(from);
+    engineRef.current?.pause();
+    setScreenBoth('settings');
+  }, [setScreenBoth]);
+
+  const openControls = useCallback((from) => {
+    setMenuReturn(from);
+    engineRef.current?.pause();
+    setScreenBoth('controls');
+  }, [setScreenBoth]);
+
+  const closeSubMenu = useCallback(() => {
+    // Return to wherever we came from; if we came from gameplay, resume it.
+    if (menuReturn === 'playing') {
+      resumeGame();
+    } else {
+      engineRef.current?.pause();
+      setScreenBoth(menuReturn);
+    }
+  }, [menuReturn, resumeGame, setScreenBoth]);
+
+  /* ---- Keyboard: Esc toggles pause during play ---- */
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        if (screenRef.current === 'playing' && tutorialMsgRef.current) {
+          // Close the reading panel first (pause behaviour continues below).
+          tutorialMsgRef.current = null;
+          setTutorialMsg(null);
+        }
+        if (screenRef.current === 'playing') {
+          // Browser also releases pointer lock; the pointerlockchange
+          // handler covers the auto-pause. This covers the edge where
+          // the lock was never acquired.
+          if (!engineRef.current?.input?.locked) pauseGame();
+        } else if (screenRef.current === 'controls' || screenRef.current === 'settings') {
+          closeSubMenu();
+        } else if (screenRef.current === 'bonfire') {
+          leaveBonfire();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pauseGame, closeSubMenu, leaveBonfire]);
+
+  /* ---- Render ---- */
+  return (
+    <div className="ash-realm">
+      <canvas
+        ref={canvasRef}
+        className="ash-canvas"
+        aria-label="The Ashen Realm — 3D game world"
+        onClick={() => {
+          // Capture the mouse when playing but unlocked
+          if (screenRef.current === 'playing') {
+            engineRef.current?.input?.requestPointerLock();
+          }
+        }}
+      />
+
+      <GameVignette />
+
+      {screen === 'playing' && <GameHUD hud={hud} invulnerable={invulnerable} />}
+      {screen === 'playing' && <GameBossBar boss={boss} />}
+
+      {toast && screen === 'playing' && (
+        <div className="ash-toast" role="status">
+          <span className="ash-toast-rune" aria-hidden="true">✦</span>
+          {toast}
+        </div>
+      )}
+
+      {screen === 'loading' && <GameLoading progress={progress} />}
+      {screen === 'error' && <GameError message={errorMsg} onLeave={leaveError} />}
+      {screen === 'title' && (
+        <GameTitleScreen
+          onStart={beginIntro}
+          onSettings={() => openSettings('title')}
+          onControls={() => openControls('title')}
+          onLeave={leave}
+        />
+      )}
+      {screen === 'intro' && (
+        <GameIntroCinema lines={INTRO_LINES} onDone={startGame} />
+      )}
+      {screen === 'playing' && (
+        <div className="ash-playing-hint" aria-hidden="true">
+          <p>CLICK TO CAPTURE THE MOUSE</p>
+        </div>
+      )}
+      {screen === 'playing' && tutorialHint && !tutorialMsg && (
+        <div className="ash-tutorial-hint" role="status">
+          Press <kbd className="ash-tutorial-key">[{tutorialHint}]</kbd> to read
+        </div>
+      )}
+      {screen === 'playing' && tutorialMsg && (
+        <GameTutorialPanel text={tutorialMsg} onClose={() => {
+          tutorialMsgRef.current = null;
+          setTutorialMsg(null);
+        }}
+        />
+      )}
+      {screen === 'paused' && (
+        <GamePauseMenu
+          onResume={resumeGame}
+          onSettings={() => openSettings('paused')}
+          onControls={() => openControls('paused')}
+          onLeave={leave}
+        />
+      )}
+      {screen === 'bonfire' && (
+        <GameBonfireMenu
+          info={bonfireInfo}
+          onLevelUp={doLevelUp}
+          onLeave={leaveBonfire}
+        />
+      )}
+      {screen === 'settings' && (
+        <GameSettings settings={settings} onChange={setSettings} onBack={closeSubMenu} />
+      )}
+      {screen === 'controls' && <GameControls onBack={closeSubMenu} />}
+      {screen === 'dead' && <GameDeathScreen onRespawn={respawn} />}
+      {screen === 'victory' && (
+        <GameVictoryScreen onRestart={restartGame} onLeave={leave} />
+      )}
+
+      {/* Subtle connection back out of the game */}
+      <button
+        type="button"
+        className="ash-leave-portal"
+        onClick={leave}
+        aria-label="Leave the game"
+        title="Leave the game"
+      >
+        ← Exit
+      </button>
+    </div>
+  );
+};
+
+export default AshenRealm;

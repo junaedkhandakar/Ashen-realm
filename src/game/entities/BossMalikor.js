@@ -22,6 +22,13 @@ import { CONFIG, PlayerState, threatMults } from '../config.js';
 import { Progress } from '../systems/Progress.js';
 import { loadGlbActor } from './GlbActor.js';
 import { resolveCircleColliders, separateCircles } from '../systems/collision.js';
+import { Telegraph } from '../ai/telegraph.js';
+import {
+  BossMemory,
+  CHAIN_RULES,
+  hesitationDelay,
+  showBossTelegraph,
+} from '../ai/bossKit.js';
 
 function lerpAngle(a, b, t) {
   let d = (b - a) % (Math.PI * 2);
@@ -83,6 +90,23 @@ function facadeMat(m) {
   return m;
 }
 
+/* ---- Malikor's moveset table (agent:ashen-ai) — telegraph shapes +
+   strike numbers for every attack the state machine can pick. The
+   original three attacks kept their inline ternaries; this table
+   centralises those AND adds the new keys (uppercut / roar /
+   chain_grab / triple_slam) with `kind` driving the ground-decal
+   dispatcher (undefined → swing wedge, 'lunge' → travel strip,
+   'quake' → radial circle). ---- */
+const MALIKOR_MOVES = {
+  mace_cleave: { damage: 22, range: 3.2, arc: 1.2, speed: 5.5, dur: 0.28 },
+  slam: { damage: 34, range: 3.6, arc: 1.2, speed: 4.2, dur: 0.28 },
+  charge: { damage: 28, range: 3.4, arc: 0.5, speed: 10.5, dur: 0.42, kind: 'lunge' },
+  uppercut: { damage: 30, range: 3.0, arc: 0.7, speed: 6.5, dur: 0.3 },
+  roar: { damage: 16, range: 4.6, arc: Math.PI, speed: 0, dur: 0.34, kind: 'quake' },
+  chain_grab: { damage: 42, range: 4.2, arc: 0.45, speed: 8.5, dur: 0.5, kind: 'lunge' },
+  triple_slam: { damage: 34, range: 3.6, arc: 1.2, speed: 4.2, dur: 0.28 },
+};
+
 export class BossMalikor {
   constructor(scene, colliders, hooks = {}) {
     this.scene = scene;
@@ -124,6 +148,14 @@ export class BossMalikor {
     this._backstepDir = { x: 0, z: 0 };
     this._strafeSide = Math.random() < 0.5 ? -1 : 1;
     this._strafeFlipT = 2 + Math.random() * 2;
+    // AI layer (agent:ashen-ai): player memory (heal/roll/whiff reads +
+    // pressure counters) + combo-string bookkeeping for heal-punish,
+    // anti-chain desync and post-string breathers.
+    this._mem = new BossMemory();
+    this._tg = null;         // lazy Telegraph — windup ground decals
+    this._desyncT = 0;       // forced retreat flag (anti-chain-lock)
+    this._breatherT = 0;     // forced pause after a full combo string
+    this._slamLeft = 0;      // triple-slam remaining hits (phase 2)
 
     /* ---- Procedural dark-fantasy rig — MALIKOR, 3.2m corrupted knight.
        Named part pivots (torso / arm groups / legs) drive all animation;
@@ -431,8 +463,14 @@ export class BossMalikor {
         g.play('combatIdle', { fade: 0.14 });
         break;
       case 'strike':
+        // New moveset keys map onto the closest available clip:
+        // slam/triple_slam/uppercut → cross (overhead), charge/chain_grab
+        // → jab (lunge), roar/mace_cleave → attack.
         g.play(
-          this._currentAttack === 'slam' ? 'cross' : this._currentAttack === 'charge' ? 'jab' : 'attack',
+          this._currentAttack === 'slam' || this._currentAttack === 'triple_slam'
+            || this._currentAttack === 'uppercut' ? 'cross'
+            : this._currentAttack === 'charge' || this._currentAttack === 'chain_grab' ? 'jab'
+              : 'attack',
           { once: true, fade: 0.05, timeScale: 1.1 }
         );
         break;
@@ -491,6 +529,7 @@ export class BossMalikor {
 
     this.health -= amount;
     this.flashT = 0.12;
+    this._mem.noteHitOnUs(); // feeds the desync backstep + whiff windows
 
     if (this.health <= 0) {
       this.health = 0;
@@ -506,11 +545,17 @@ export class BossMalikor {
       this.flameMaterial.emissive.setHex(0xc026d3); // Blazing violet
       this.flameMaterial.emissiveIntensity = 2.2;
       this._setGlbAccent();
+      this._tg?.hide();      // a decal must not outlive the cutscene
+      this._mem.ourChain = 0;
+      this._breatherT = 0;
+      this._desyncT = 0;
+      this._slamLeft = 0;
       this.hooks.onPhase2?.(this);
       this.hooks.onRoar?.();
     }
 
     if (amount >= 32 && this.state !== 'windup') {
+      this._tg?.hide(); // interrupted mid-telegraph — kill the decal too
       this._setState('hit');
     }
     return true;
@@ -563,6 +608,23 @@ export class BossMalikor {
     // you step into the ring", never "are you near the boss".
     const pdArena = Math.hypot(player.position.x - this.spawn.x, player.position.z - this.spawn.z);
 
+    // AI memory (ai/bossKit.js): edge-detect heal/roll/swing + pressure.
+    this._mem.update(dt, player);
+
+    // Anti-chain-lock desync: three unanswered hits means the player
+    // owns this exchange — break off with a heavy retreat instead of
+    // eating stagger #4 (souls bosses disengage when they're losing).
+    if (
+      !playerDead && this._mem.wantsDesync()
+      && (this.state === 'chase' || this.state === 'recover')
+    ) {
+      this._mem.hitsOnUs = 0; // consume the trigger
+      this._desyncT = 0.55;
+      this._tg?.hide();
+      this._backstepDir = { x: -dirX, z: -dirZ };
+      this._setState('backstep');
+    }
+
     switch (this.state) {
       case 'idle':
         // Wake only when the player steps INSIDE the ring — resting at
@@ -591,58 +653,85 @@ export class BossMalikor {
           this._strafeSide *= -1;
         }
         if (dist > 3.2) {
+          // Estus punish: a visible sip turns the approach into a rush —
+          // healing in the vanguard's face is never free.
+          const spd = this._mem.healing ? speed * 1.5 : speed;
           const ax = dirX + -dirZ * this._strafeSide * 0.4;
           const az = dirZ + dirX * this._strafeSide * 0.4;
           const al = Math.hypot(ax, az) || 1;
-          this.position.x += (ax / al) * speed * dt;
-          this.position.z += (az / al) * speed * dt;
+          this.position.x += (ax / al) * spd * dt;
+          this.position.z += (az / al) * spd * dt;
           // Out of reach: sometimes roar and leap in with the charge
           if (dist > 7 && this.stateT > 0.25 && Math.random() < dt * 1.5) {
             this._pickAttack(dist);
           }
-        } else if (this.stateT > 0.2) {
-          // In reach: usually swing — sometimes hop back to re-space and bait
-          if (Math.random() < CONFIG.ai.bossBackstepChance) {
-            this._backstepDir = { x: -dirX, z: -dirZ };
-            this._setState('backstep');
-          } else {
-            this._pickAttack(dist);
+        } else {
+          // BossMemory openings (ai/bossKit.js): a visible estus sip, an
+          // ending roll (i-frames gone) or a whiffed swing collapse the
+          // approach delay and skip the backstep bait — punish it.
+          const mem = this._mem;
+          const opening = mem.healPunish(dist, 6.2)
+            || mem.rollPunish(dist, 5.2)
+            || mem.whiffPunish(dist, 4.7);
+          if (this.stateT > (opening ? 0.05 : 0.2)) {
+            // In reach: usually swing — sometimes hop back to re-space and bait
+            if (!opening && Math.random() < CONFIG.ai.bossBackstepChance) {
+              this._backstepDir = { x: -dirX, z: -dirZ };
+              this._setState('backstep');
+            } else {
+              this._pickAttack(dist, false, opening);
+            }
           }
         }
         break;
 
-      case 'backstep':
-        // Heavy hop out of range while keeping eyes on the player
-        this.position.x += this._backstepDir.x * 3.4 * dt;
-        this.position.z += this._backstepDir.z * 3.4 * dt;
+      case 'backstep': {
+        // Heavy hop out of range while keeping eyes on the player; a
+        // desync retreat (anti-chain-lock) runs longer and faster.
+        const desync = this._desyncT > 0;
+        const spd = desync ? 4.6 : 3.4;
+        this.position.x += this._backstepDir.x * spd * dt;
+        this.position.z += this._backstepDir.z * spd * dt;
         this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, 8 * dt));
-        if (this.stateT >= 0.32) {
+        if (this.stateT >= (desync ? 0.55 : 0.32)) {
+          this._desyncT = 0;
           this._setState('chase');
         }
         break;
+      }
 
       case 'windup': {
-        const base = this._currentAttack === 'slam' ? 0.95
-          : this._currentAttack === 'charge' ? 0.72
-            : 0.65;
-        const windupTime = (base + this._windupDelay) * (this.phase === 2 ? 0.85 : 1);
-        if (this.stateT < windupTime * 0.6) {
+        const base = this._windupBase();
+        const p2Mult = this.phase === 2 ? 0.85 : 1;
+        const windupTime = (base + this._windupDelay) * p2Mult;
+        // Track during the EARLY windup only — the cut sits at 0.6×base
+        // (not the delayed total), so a hesitation hold freezes tracking
+        // and the swing arrives late against a dodge timed to the
+        // original cadence.
+        if (this.stateT < base * 0.6 * p2Mult) {
           this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, 3 * dt));
         }
+        // Ground decal: swing wedge / charge strip / roar circle —
+        // amber→red fill communicates danger zone AND time-to-impact.
+        if (!this._tg) this._tg = new Telegraph(this.scene, 'malikorTg');
+        const pulse = (Math.sin(this._idleT * 26) + 1) * 0.5;
+        showBossTelegraph(this._tg, this,
+          MALIKOR_MOVES[this._currentAttack] || MALIKOR_MOVES.mace_cleave,
+          Math.min(this.stateT / Math.max(0.05, windupTime), 1), pulse);
         if (this.stateT >= windupTime) {
           this._strikeDidHit = false;
           this._slamVfxDone = false;
           this._strikeDir = { x: Math.sin(this.facing), z: Math.cos(this.facing) };
-          this._strikeSpeed = this._currentAttack === 'charge' ? 10.5
-            : this._currentAttack === 'slam' ? 4.2
-              : 5.5;
+          this._strikeSpeed = (MALIKOR_MOVES[this._currentAttack] || MALIKOR_MOVES.mace_cleave).speed;
           this._setState('strike');
           this.hooks.onStrike?.(this._currentAttack);
+          if (this._currentAttack === 'roar') this.hooks.onRoar?.(); // the roar IS the strike
         }
         break;
       }
 
       case 'strike': {
+        const move = MALIKOR_MOVES[this._currentAttack] || MALIKOR_MOVES.mace_cleave;
         this.position.x += this._strikeDir.x * this._strikeSpeed * dt;
         this.position.z += this._strikeDir.z * this._strikeSpeed * dt;
 
@@ -653,63 +742,95 @@ export class BossMalikor {
         // ~0.8m into the dash while still metres short of the player, and the
         // whole gap-close whiffed. Resampling each frame means the charge
         // connects the frame it actually arrives, but still hits only once.
-        const strikeDur = this._currentAttack === 'charge' ? 0.42 : 0.28;
+        const strikeDur = move.dur;
         if (!this._strikeDidHit && this.stateT >= 0.08 && this.stateT < strikeDur) {
-          const range = this._currentAttack === 'slam' ? 3.6
-            : this._currentAttack === 'charge' ? 3.4
-              : 3.2;
-          if (!playerDead && dist < range + 0.5) {
-            const dmg = this._currentAttack === 'slam' ? 34
-              : this._currentAttack === 'charge' ? 28
-                : 22;
-            const kb = this._currentAttack === 'charge' ? 7.5 : 6.0;
+          if (!playerDead && dist < move.range + 0.5) {
+            const dmg = move.damage;
+            const kb = this._currentAttack === 'chain_grab' ? 10
+              : this._currentAttack === 'charge' ? 7.5
+                : this._currentAttack === 'roar' ? 9
+                  : this._currentAttack === 'uppercut' ? 8.5
+                    : 6.0;
             // Hit only if the swing actually faces the target (same arc
             // test as Boss/Husk) — rolling behind the vanguard whiffs.
-            const arc = this._currentAttack === 'charge' ? 0.5 : 1.2;
+            // The roar is radial (kind 'quake'): distance only, no facing.
             const toPlayerAngle = Math.atan2(dirX, dirZ);
             let angleDiff = Math.abs(toPlayerAngle - this.facing) % (Math.PI * 2);
             if (angleDiff > Math.PI) angleDiff = Math.PI * 2 - angleDiff;
-            if (angleDiff < arc || dist < 1.0) {
+            const arcOk = move.kind === 'quake' || angleDiff < move.arc || dist < 1.0;
+            if (arcOk) {
               this._strikeDidHit = true; // latch only once it actually connects
               const res = player.takeDamage(dmg, dirX, dirZ, kb);
               if (res === 'parry') {
+                this._tg?.hide();
                 this._setState('hit');
                 this.stateT = -0.8; // Staggered by player parry!
+              } else if (res) {
+                this._mem.noteLanded(); // string + pressure bookkeeping
               }
             }
           }
         }
-        if (this._currentAttack === 'slam' && !this._slamVfxDone) {
+        // Slam/roar shockwave vfx: slams hit the ground 2.2m ahead, the
+        // roar erupts radially under Malikor himself.
+        if ((this._currentAttack === 'slam' || this._currentAttack === 'triple_slam'
+          || this._currentAttack === 'roar') && !this._slamVfxDone) {
           this._slamVfxDone = true;
-          {
-            this.hooks.onShockwave?.(
-              new Vector3(
+          this.hooks.onShockwave?.(
+            this._currentAttack === 'roar'
+              ? new Vector3(this.position.x, 0, this.position.z)
+              : new Vector3(
                 this.position.x + this._strikeDir.x * 2.2,
                 0,
                 this.position.z + this._strikeDir.z * 2.2
               )
-            );
-          }
+          );
         }
         if (this.stateT >= strikeDur) {
-          this._setState('recover');
+          // Triple-slam finisher (phase 2): slams #2 and #3 come back on
+          // a short, readable beat instead of resetting to neutral —
+          // _windupDelay negative shortens the gap between impacts.
+          if (this._currentAttack === 'triple_slam' && this._slamLeft > 1) {
+            this._slamLeft -= 1;
+            this._windupDelay = -0.38; // (0.95 − 0.38) × 0.85 ≈ 0.49s beat
+            this._setState('windup');
+          } else {
+            this._tg?.hide(); // decal dies with the swing
+            // A FULL combo string (3 landed hits) forces a real breather —
+            // bosses commit, then reset; they don't true-combo you down.
+            if (this._mem.ourChain >= CHAIN_RULES.maxString) {
+              this._breatherT = this._mem.breather();
+            }
+            this._setState('recover');
+          }
         }
         break;
       }
 
       case 'recover': {
-        let rec = this.phase === 2 ? 0.55 : 0.75;
+        // A missed chain-grab hangs long enough to punish — the classic
+        // souls whiff window on a committed grab.
+        let rec = this._currentAttack === 'chain_grab' ? 1.15
+          : this.phase === 2 ? 0.55 : 0.75;
         // Heal-punish (CONFIG.ai): estus mid-fight cuts our recovery —
         // the window to punish a sip is real, like every souls boss.
         if (this.player?.state === PlayerState.HEALING) {
           rec = Math.max(0.12, rec - CONFIG.ai.bossPunishDelay);
         }
-        if (this.stateT >= rec) {
-          // Combo pressure: chain a quick follow-up instead of resetting
+        // Forced breather after a FULL string is a floor over recovery.
+        if (this.stateT >= Math.max(rec, this._breatherT)) {
+          this._breatherT = 0;
+          // Combo pressure: chain a quick follow-up instead of resetting —
+          // but only while the string has attacks left (CHAIN_RULES).
           const comboChance = this.phase === 2 ? 0.5 : 0.28;
-          if (!playerDead && dist < 5.2 && Math.random() < comboChance) {
+          if (
+            !playerDead && dist < 5.2 && this._mem.canExtendString()
+            && Math.random() < comboChance
+          ) {
             this._pickAttack(dist, true);
           } else {
+            this._mem.ourChain = 0; // string over — back to neutral
+            this._tg?.hide();
             this._setState('chase');
           }
         }
@@ -755,18 +876,52 @@ export class BossMalikor {
     }
   }
 
-  _pickAttack(dist = 3, chained = false) {
+  _pickAttack(dist = 3, chained = false, opening = false) {
+    const mem = this._mem;
+    // Anti-true-combo: never START a fresh string while the player is
+    // still reeling from our last hit — hold pressure instead (an
+    // in-flight string may still extend; that IS the combo).
+    if (mem.ourChain === 0 && this.player?.state === PlayerState.HIT) {
+      this._setState('chase');
+      return;
+    }
     this._attackCount += 1;
-    // Pick by range so every tool gets used at its moment
+    // Pick by range so every tool gets used at its moment. Phase 2
+    // adds the uppercut launcher, the roar and the triple-slam finisher.
+    const p2 = this.phase === 2;
     let pool;
-    if (dist > 7) pool = ['charge', 'charge', 'slam'];
-    else if (dist > 4.2) pool = ['slam', 'charge'];
-    else pool = this.phase === 2 ? ['mace_cleave', 'mace_cleave', 'slam'] : ['mace_cleave', 'slam'];
+    if (dist > 7) pool = ['charge', 'charge', 'slam', 'chain_grab'];
+    else if (dist > 4.2) pool = p2 ? ['slam', 'charge', 'roar', 'chain_grab'] : ['slam', 'charge', 'roar'];
+    else pool = p2
+      ? ['mace_cleave', 'mace_cleave', 'slam', 'uppercut', 'triple_slam']
+      : ['mace_cleave', 'slam', 'uppercut'];
+    // Estus punish: the quick vertical is the answer to a sip at
+    // sword's length — fast, high, and it beats the flask animation.
+    if (opening && mem.healing) pool = ['uppercut'];
     this._currentAttack = pool[(Math.random() * pool.length) | 0];
-    // Mixup: sometimes hold the windup to punish panic rolls
-    this._windupDelay = Math.random() < 0.3 ? 0.22 + Math.random() * 0.16 : 0;
+    if (this._currentAttack === 'triple_slam') this._slamLeft = 3;
+    // Hesitation (ai/bossKit): variable windup holds desync dodge timing
+    // from muscle memory; chained follow-ups come out quicker.
+    this._windupDelay = opening ? 0 : hesitationDelay(this._windupBase(), this.phase);
     if (chained) this._windupDelay *= 0.5; // combos come out quicker
     this._setState('windup');
+  }
+
+  /**
+   * Base windup per attack (agent:ashen-ai) — one table for the state
+   * machine AND the hesitation draw, so a delayed swing always delays
+   * against the right base number.
+   */
+  _windupBase() {
+    switch (this._currentAttack) {
+      case 'slam':
+      case 'triple_slam': return 0.95;
+      case 'charge': return 0.72;
+      case 'chain_grab': return 0.9;
+      case 'roar': return 0.8;
+      case 'uppercut': return 0.5;
+      default: return 0.65;
+    }
   }
 
   _updateDead(dt) {
@@ -911,6 +1066,13 @@ export class BossMalikor {
     this._victoryFired = false;
     this._deathT = 0;
     this._windupDelay = 0;
+    // AI layer: forget pressure counters, combo string, pending
+    // backstep/breather/triple-slam and hide any live ground decal.
+    this._mem.reset();
+    this._tg?.hide();
+    this._desyncT = 0;
+    this._breatherT = 0;
+    this._slamLeft = 0;
     this.flashT = 0;
     this._flashing = false;
     this.flameMaterial.emissive.setHex(0x7c3aed);
@@ -930,6 +1092,8 @@ export class BossMalikor {
   }
 
   dispose() {
+    this._tg?.dispose(); // windup ground decals + shared material
+    this._tg = null;
     if (this.glb) this.glb.dispose();
     this.model.traverse((obj) => {
       if (obj instanceof Mesh) obj.dispose(false, true); // covers geometry + materials

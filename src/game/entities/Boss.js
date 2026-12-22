@@ -33,6 +33,14 @@ import { loadGlbActor, loadGlbProp } from './GlbActor.js';
 import { resolveCircleColliders, separateCircles } from '../systems/collision.js';
 import { color3ToHex, color4FromHex, glowDotTexture, hexToColor3, unlitMat } from '../core/babylonKit.js';
 import { terrainHeight } from '../systems/terrain.js';
+import { Telegraph } from '../ai/telegraph.js';
+import {
+  BossMemory,
+  CHAIN_RULES,
+  BOSS_MOVESETS,
+  hesitationDelay,
+  showBossTelegraph,
+} from '../ai/bossKit.js';
 
 function lerpAngle(a, b, t) {
   let d = (b - a) % (Math.PI * 2);
@@ -187,6 +195,10 @@ export class Boss {
       ...(opts.stats || {}),
     };
     this.glbKey = this.cfg.glbKey || 'sovereign';
+    // AI moveset merge (ai/bossKit.js): config stays authoritative for
+    // every attack it defines; these only ADD the lunge/sweep/quake
+    // kinds, which ride the existing strike/hit/vfx hooks unchanged.
+    this.cfg.attacks = { ...this.cfg.attacks, ...(BOSS_MOVESETS[this.glbKey] || {}) };
     this.name = this.cfg.name;
     // Hitbox radius for the player's melee (CombatSystem reads target.radius,
     // else a 0.6 fallback that made the 4.4m Colossus feel paper-thin).
@@ -245,6 +257,13 @@ export class Boss {
     this._windupDelay = 0;
     this._strafeSide = Math.random() < 0.5 ? -1 : 1;
     this._strafeFlipT = 1.8 + Math.random() * 2;
+    // AI layer (agent:ashen-ai): player memory (heal/roll/whiff reads +
+    // pressure counters) and the combo-string bookkeeping that feeds
+    // heal-punish, anti-chain desync and post-string breathers.
+    this._mem = new BossMemory();
+    this._tg = null;           // lazy Telegraph — windup ground decals
+    this._desyncT = 0;         // forced backstep timer (anti-chain-lock)
+    this._breatherT = 0;       // forced pause after a full combo string
 
     this._mats = [];
     this.model.traverse((obj) => {
@@ -366,13 +385,14 @@ export class Boss {
           const p = Math.min(this.stateT / (atk?.active || 0.4), 1);
           this._spinOffset = Math.PI * 2 * easeInOut(p);
         }
-        g.play(
-          this._currentAttack === 'thrust' ? 'attackStab'
+        // Moveset kinds carry their own clip (lunge→stab, sweep→swipe,
+        // quake→slam); legacy keys fall through the original mapping.
+        const clip = this.cfg.attacks[this._currentAttack]?.clip
+          || (this._currentAttack === 'thrust' ? 'attackStab'
             : this._currentAttack === 'slam' ? 'attackSlam'
-            : this._currentAttack === 'spin' ? 'attackSpin'
-            : 'attackSwipe',
-          { once: true, fade: 0.05, timeScale: this.phase === 2 ? 1.12 : 1 }
-        );
+              : this._currentAttack === 'spin' ? 'attackSpin'
+                : 'attackSwipe');
+        g.play(clip, { once: true, fade: 0.05, timeScale: this.phase === 2 ? 1.12 : 1 });
         break;
       }
       case BossState.RECOVER:
@@ -470,6 +490,7 @@ export class Boss {
 
     this.health -= amount;
     this.flashT = 0.12;
+    this._mem.noteHitOnUs(); // feeds the desync backstep + whiff windows
 
     if (this.health <= 0) {
       this.health = 0;
@@ -487,6 +508,10 @@ export class Boss {
     ) {
       this.phase = 2;
       this._setPhaseVisual(2);
+      this._tg?.hide();      // a decal must not outlive the cutscene
+      this._mem.ourChain = 0;
+      this._breatherT = 0;
+      this._desyncT = 0;
       this._setState(BossState.PHASE_TRANSITION);
       this.hooks.onPhaseTransition?.();
       return true;
@@ -499,6 +524,7 @@ export class Boss {
       && this.state !== BossState.WINDUP
       && this.state !== BossState.PHASE_TRANSITION
     ) {
+      this._tg?.hide(); // interrupted mid-telegraph — kill the decal too
       this._setState(BossState.HIT);
     }
     return true;
@@ -540,6 +566,22 @@ export class Boss {
     const dirX = dist > 1e-4 ? dx / dist : 0;
     const dirZ = dist > 1e-4 ? dz / dist : 0;
     const speedMult = this.phase === 2 ? cfg.phase2SpeedMult : 1;
+
+    // AI memory (ai/bossKit.js): edge-detect heal/roll/swing + pressure.
+    this._mem.update(dt, player);
+
+    // Anti-chain-lock desync: three unanswered hits means the player
+    // owns this exchange — break off mid-pressure and reset neutral
+    // instead of eating stagger #4 (souls bosses disengage when losing).
+    if (
+      !playerDead && this._mem.wantsDesync()
+      && (this.state === BossState.CHASE || this.state === BossState.COOLDOWN)
+    ) {
+      this._mem.hitsOnUs = 0; // consume the trigger
+      this._desyncT = 0.55;
+      this._tg?.hide();
+      this._setState(BossState.COOLDOWN);
+    }
 
     switch (this.state) {
       case BossState.INTRO:
@@ -585,8 +627,18 @@ export class Boss {
           const al = Math.hypot(ax, az) || 1;
           this.position.x += (ax / al) * speed * dt;
           this.position.z += (az / al) * speed * dt;
-        } else if (this.stateT > 0.2) {
-          this._pickAttack(dist);
+        } else {
+          // BossMemory openings (ai/bossKit.js): a visible estus sip, an
+          // ending roll (i-frames gone) or a whiffed swing inside punish
+          // range collapse the approach delay — sipping in this boss's
+          // face is never free, and recovery frames are the window.
+          const mem = this._mem;
+          const opening = mem.healPunish(dist, cfg.attackRange + 3)
+            || mem.rollPunish(dist, cfg.attackRange + 2)
+            || mem.whiffPunish(dist, cfg.attackRange + 1.5);
+          if (this.stateT > (opening ? 0.06 : 0.2)) {
+            this._pickAttack(dist, opening);
+          }
         }
         break;
       }
@@ -594,10 +646,19 @@ export class Boss {
       case BossState.WINDUP: {
         const atk = cfg.attacks[this._currentAttack];
         const windupTime = atk.windup + this._windupDelay;
-        // Track during the early windup — readable, dodgeable
-        if (this.stateT < windupTime * 0.6) {
+        // Track during the EARLY windup only — readable, dodgeable. The
+        // cut sits at 0.6×base (not the delayed total), so a hesitation
+        // hold freezes tracking and the swing arrives late against a
+        // player who already rolled on the original cadence.
+        if (this.stateT < atk.windup * 0.6) {
           this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, 2.5 * dt));
         }
+        // Ground decal: wedge / lunge strip / quake circle — amber→red
+        // fill communicates both the danger zone and time-to-impact.
+        if (!this._tg) this._tg = new Telegraph(this.scene, `bossTg_${this.glbKey}`);
+        const pulse = (Math.sin(this._idleT * 26) + 1) * 0.5;
+        showBossTelegraph(this._tg, this, atk,
+          Math.min(this.stateT / Math.max(0.05, windupTime), 1), pulse);
         if (this.stateT >= windupTime) {
           this._strikeDidHit = false;
           this._strikeDir = {
@@ -612,12 +673,16 @@ export class Boss {
             `boss_${this._currentAttack}`,
             this.phase === 2
           );
-          if (this._currentAttack === 'slam') {
-            const impactPos = new Vector3(
-              this.position.x + this._strikeDir.x * 2.4,
-              0,
-              this.position.z + this._strikeDir.z * 2.4
-            );
+          // Slam chops the ground 2.4m ahead; a quake erupts radially
+          // under the boss itself (both ride the same shockwave hook).
+          if (this._currentAttack === 'slam' || atk.kind === 'quake') {
+            const impactPos = atk.kind === 'quake'
+              ? new Vector3(this.position.x, 0, this.position.z)
+              : new Vector3(
+                this.position.x + this._strikeDir.x * 2.4,
+                0,
+                this.position.z + this._strikeDir.z * 2.4
+              );
             this.hooks.onShockwave?.(impactPos);
           }
         }
@@ -626,11 +691,15 @@ export class Boss {
 
       case BossState.STRIKE: {
         const atk = cfg.attacks[this._currentAttack];
-        // Lunge (the spin stays rooted)
-        if (this._currentAttack !== 'spin') {
-          this.position.x += this._strikeDir.x * 5.5 * dt;
-          this.position.z += this._strikeDir.z * 5.5 * dt;
-        }
+        // Kind-driven travel (ai/bossKit): a lunge bursts at its own
+        // lungeSpeed, quake + spin stay rooted (a radial eruption and a
+        // whirl both hit around themselves), everything else drifts.
+        const travel = atk.kind === 'quake' ? 0
+          : atk.kind === 'lunge' ? (atk.lungeSpeed ?? 10)
+            : this._currentAttack === 'spin' ? 0
+              : 5.5;
+        this.position.x += this._strikeDir.x * travel * dt;
+        this.position.z += this._strikeDir.z * travel * dt;
         // Resample the hit every frame until it lands or the window closes
         // (was: one sample at 0.06s, so thrust/slam lunged metres short of
         // the player and whiffed — the gap-close never connected).
@@ -640,17 +709,28 @@ export class Boss {
             const toPlayerAngle = Math.atan2(dirX, dirZ);
             let angleDiff = Math.abs(toPlayerAngle - this.facing) % (Math.PI * 2);
             if (angleDiff > Math.PI) angleDiff = Math.PI * 2 - angleDiff;
-            if (angleDiff < atk.arc || dist < 1.0) {
+            // quake is radial — no facing test, only distance.
+            const arcOk = atk.kind === 'quake' || angleDiff < atk.arc || dist < 1.0;
+            if (arcOk) {
               this._strikeDidHit = true; // latch only once it connects
               const res = player.takeDamage(atk.damage, dirX, dirZ, 6);
               if (res === 'parry') {
+                this._tg?.hide();
                 this._setState(BossState.HIT);
                 this.stateT = -0.6; // Staggered by parry
+              } else if (res) {
+                this._mem.noteLanded(); // string + pressure bookkeeping
               }
             }
           }
         }
         if (this.stateT >= strikeDur) {
+          this._tg?.hide(); // decal dies with the swing
+          // A FULL combo string (3 landed hits) forces a real breather —
+          // bosses commit, then reset; they don't true-combo you down.
+          if (this._mem.ourChain >= CHAIN_RULES.maxString) {
+            this._breatherT = this._mem.breather();
+          }
           this._setState(BossState.RECOVER);
         }
         break;
@@ -668,17 +748,36 @@ export class Boss {
         break;
       }
 
-      case BossState.COOLDOWN:
-        if (this.stateT >= 0.5 / speedMult) {
-          // Phase 2 presses the advantage with follow-up chains
+      case BossState.COOLDOWN: {
+        // DESYNC BACKSTEP (anti-chain-lock): step out of the exchange
+        // and reset neutral rather than eat the next stagger chain.
+        if (this._desyncT > 0) {
+          this._desyncT -= dt;
+          this.position.x -= dirX * 4.5 * dt;
+          this.position.z -= dirZ * 4.5 * dt;
+          this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, 4 * dt));
+          if (this._desyncT <= 0) this._setState(BossState.CHASE);
+          break;
+        }
+        // Breather after a FULL string is a floor over the normal pause.
+        if (this.stateT >= Math.max(this._breatherT, 0.5 / speedMult)) {
+          this._breatherT = 0;
+          // Phase 2 presses the advantage with follow-up chains — but
+          // only while the string has attacks left in it (CHAIN_RULES:
+          // a boss commits for ≤3, then gives the player room back).
           const comboChance = this.phase === 2 ? 0.5 : 0.22;
-          if (!playerDead && dist < 6 && Math.random() < comboChance) {
+          if (
+            !playerDead && dist < 6 && this._mem.canExtendString()
+            && Math.random() < comboChance
+          ) {
             this._pickAttack(dist);
           } else {
+            this._mem.ourChain = 0; // string over — back to neutral
             this._setState(BossState.CHASE);
           }
         }
         break;
+      }
 
       case BossState.HIT:
         if (this.stateT >= 0.3) {
@@ -739,20 +838,57 @@ export class Boss {
     }
   }
 
-  _pickAttack(dist = 3) {
+  _pickAttack(dist = 3, opening = false) {
     const p2 = this.phase === 2;
-    // Range-appropriate selection — every move gets used at its moment
+    const A = this.cfg.attacks;
+    const mem = this._mem;
+    // Anti-true-combo: never START a fresh string while the player is
+    // still reeling from our last hit — hold pressure instead (an
+    // in-flight string may still extend; that IS the combo).
+    if (mem.ourChain === 0 && this.player?.state === PlayerState.HIT) {
+      this._setState(BossState.CHASE);
+      return;
+    }
+    // Range-appropriate selection — every move gets used at its moment.
+    // Phase-gated moves (spin, quake) are filtered out until phase 2.
     let pool;
-    if (dist > 6.5) pool = ['thrust', 'slam'];
-    else if (dist > 3.6) pool = p2 ? ['slam', 'thrust', 'spin'] : ['slam', 'swipe', 'thrust'];
-    else pool = p2 ? ['swipe', 'spin', 'swipe'] : ['swipe', 'swipe', 'thrust'];
+    if (dist > 6.5) pool = ['thrust', 'slam', 'lunge'];
+    else if (dist > 3.6) {
+      pool = p2
+        ? ['slam', 'thrust', 'spin', 'lunge', 'sweep', 'quake']
+        : ['slam', 'swipe', 'thrust', 'lunge', 'sweep'];
+    } else {
+      pool = p2 ? ['swipe', 'spin', 'swipe', 'sweep'] : ['swipe', 'swipe', 'thrust', 'sweep'];
+    }
+    pool = pool.filter((k) => A[k] && (A[k].phase !== 2 || p2));
+    if (!pool.length) pool = ['swipe'];
+    // Estus punish: commit to a gap-closer — a sip mid-fight must cost
+    // the player distance AND health, never just flask charges.
+    if (opening && mem.healing && (A.lunge || A.thrust)) {
+      const gap = pool.filter((k) => k === 'lunge' || k === 'thrust');
+      if (gap.length) pool = gap;
+    }
     this._currentAttack = pool[(Math.random() * pool.length) | 0];
     this._attackCount += 1;
-    // Mixup: hold the windup to punish panic rolls (more often in phase 2)
-    this._windupDelay = Math.random() < (p2 ? 0.35 : 0.25)
-      ? 0.25 + Math.random() * 0.18
-      : 0;
+    // Hesitation (ai/bossKit): variable windup holds desync dodge timing
+    // from muscle memory — skipped on openings so punishes stay crisp.
+    this._windupDelay = opening
+      ? 0
+      : hesitationDelay(A[this._currentAttack].windup, this.phase);
     this._setState(BossState.WINDUP);
+  }
+
+  /**
+   * Attack key → procedural pose family. The additive moveset kinds
+   * reuse the closest rig pose (lunge→thrust, sweep→swipe,
+   * quake→slam) so the fallback body animates every new move.
+   */
+  _poseKind() {
+    const a = this.cfg.attacks[this._currentAttack];
+    if (a?.kind === 'lunge') return 'thrust';
+    if (a?.kind === 'sweep') return 'swipe';
+    if (a?.kind === 'quake') return 'slam';
+    return this._currentAttack;
   }
 
   /* ===================== death ===================== */
@@ -834,6 +970,7 @@ export class Boss {
     const P = this.parts;
     const cfg = this.cfg;
     const t = this._idleT;
+    const kind = this._poseKind(); // moveset kinds → closest rig pose
     this._spinOffset = 0;
 
     // NOTE: Babylon is left-handed — every .x/.y rotation term below is
@@ -883,18 +1020,18 @@ export class Boss {
         const raise = easeOut(p);
         const flare = 1 + raise * (1.5 + Math.sin(t * 26) * 0.5);
 
-        if (this._currentAttack === 'swipe') {
+        if (kind === 'swipe') {
           P.armR.rotation.x = 0.15 + 1.6 * raise;
           P.armR.rotation.z = -1.1 * raise;
           P.armL.rotation.x = -0.4;
-        } else if (this._currentAttack === 'thrust') {
+        } else if (kind === 'thrust') {
           P.armR.rotation.x = 0.15 + 0.9 * raise;
           P.armR.rotation.z = 0.7 * raise;
           // Left gauntlet closes on the grip — two-handed thrust
           P.armL.rotation.x = -0.2 + 0.85 * raise;
           P.armL.rotation.z = 0.35 + 0.6 * raise;
           P.torso.rotation.y = -0.5 * raise;
-        } else if (this._currentAttack === 'slam') {
+        } else if (kind === 'slam') {
           P.armR.rotation.x = 0.15 + 2.6 * raise;
           P.armL.rotation.x = -0.2 + 2.2 * raise;
           P.torso.rotation.x = 0.15 * raise;
@@ -915,17 +1052,17 @@ export class Boss {
         const p = Math.min(this.stateT / atk.active, 1);
         const slam = easeOut(p);
 
-        if (this._currentAttack === 'swipe') {
+        if (kind === 'swipe') {
           P.armR.rotation.x = 1.75 - 2.6 * slam;
           P.armR.rotation.z = -1.1 + 2.2 * slam;
           P.torso.rotation.y = 0.4 * slam;
-        } else if (this._currentAttack === 'thrust') {
+        } else if (kind === 'thrust') {
           P.armR.rotation.x = 1.05 - 1.9 * slam;
           P.armR.rotation.z = 0.7 - 1.4 * slam;
           P.armL.rotation.x = 0.65 - 1.1 * slam;
           P.armL.rotation.z = 0.95 - 0.6 * slam;
           P.torso.rotation.y = -0.5 + 0.9 * slam;
-        } else if (this._currentAttack === 'slam') {
+        } else if (kind === 'slam') {
           P.armR.rotation.x = 2.75 - 3.6 * slam;
           P.armL.rotation.x = 2.4 - 3.2 * slam;
           P.torso.rotation.x = 0.15 - 0.45 * slam;
@@ -1019,6 +1156,12 @@ export class Boss {
     this._attackCount = 0;
     this._currentAttack = null;
     this._windupDelay = 0;
+    // AI layer: forget pressure counters, combo string, pending
+    // backstep/breather and hide any live ground decal.
+    this._mem.reset();
+    this._tg?.hide();
+    this._desyncT = 0;
+    this._breatherT = 0;
     this._victoryFired = false;
     this._deathT = 0;
     this.flashT = 0;
@@ -1041,6 +1184,8 @@ export class Boss {
 
   /** Remove from the scene and free GPU buffers. */
   dispose() {
+    this._tg?.dispose(); // windup ground decals + shared material
+    this._tg = null;
     if (this.glb) this.glb.dispose();
     // Mesh.dispose() covers geometry (§3); collect shared materials so
     // each is disposed exactly once.

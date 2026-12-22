@@ -1,11 +1,16 @@
 /* ============================================================
    Husk — Hollow Husk enemy.
    Deterministic AI state machine:
-     IDLE → CHASE → WINDUP (telegraph: arms raise,
-     ember core flares, tracking slows) → STRIKE
-     (lunge + single hit sample) → RECOVER → COOLDOWN.
-   WINDUP/STRIKE have poise (can't be staggered);
-   every other state can. Death sinks and fades.
+     IDLE (mode: patrol / investigate / delayed-wake) → CHASE
+     (perception-driven hunt, pack commit gating, arc approach)
+     → WINDUP (telegraph: arms raise, ember core flares, tracking
+     slows, GROUND DECAL painted) → STRIKE (lunge + single hit
+     sample) → RECOVER → COOLDOWN.
+   Archetype brains (ranged hexer casts, stalker leaps, poise
+   thresholds) live in ../ai/archetypes.js; senses in
+   ../ai/perception.js; pack manners in ../ai/squad.js.
+   WINDUP/STRIKE have poise (can't be staggered) until the poise
+   meter fills; backstabs always break it. Death sinks and fades.
    ============================================================ */
 
 import {
@@ -25,6 +30,15 @@ import { resolveCircleColliders, separateCircles } from '../systems/collision.js
 import {
   standardMat, unlitMat, setEmissive, getEmissiveHex, hslColor3, color3ToHex, Engine,
 } from '../core/babylonKit.js';
+/* ---- AI layer (agent:ashen-ai) ---- */
+import { resolveBrain } from '../ai/archetypes.js';
+import { updatePerception, memoryExpired, hasLineOfSight } from '../ai/perception.js';
+import {
+  registerSquadMember, unregisterSquadMember, packMates, canCommit,
+  openLaneSide, wakeDelay, packCasting, packTelegraphing,
+} from '../ai/squad.js';
+import { Telegraph } from '../ai/telegraph.js';
+import { spawnBolt } from '../ai/bolt.js';
 
 function lerpAngle(a, b, t) {
   let d = (b - a) % (Math.PI * 2);
@@ -81,16 +95,22 @@ export class Husk {
     this.spawn = { ...spawn };
     this.hooks = hooks; // { onWindup, onStrike, onDeath }
     this.isMiniBoss = Boolean(options.isMiniBoss);
-    // Variant selection (husk | brute | stalker) — stats overlay CONFIG.husk.
-    // MUST come before the health line below reads this.cfg.
+    // Variant selection (husk | brute | stalker | hexer). The merged brain
+    // (stats + AI profile + model look) comes from ../ai/archetypes.js so
+    // new types never require config.js edits. MUST come before the health
+    // line below reads this.cfg.
     this.variant = options.variant || 'husk';
-    this.vt = CONFIG.enemyTypes?.[this.variant] || null;
-    this.cfg = { ...CONFIG.husk, ...(this.vt?.stats || {}) };
+    const brain = resolveBrain(this.variant, CONFIG);
+    this.cfg = brain.cfg;
+    // AI personality: sensory defaults ← config defaults ← variant ← type.
+    this.ai = brain.ai;
+    // "look" = model/clips/tint/height/name (the old enemyTypes entry,
+    // now merged with the archetype spec — hexer lives ONLY in archetypes).
+    this.vt = brain.look;
     // Hitbox radius the player's swings test against (CombatSystem reads
     // target.radius, else falls back to 0.6). Scaled-up mini-bosses widen too.
     this.radius = this.isMiniBoss ? this.cfg.radius * 1.4 : this.cfg.radius;
-    // AI personality: variant profile over CONFIG.ai.huskDefaults.
-    this.ai = { ...CONFIG.ai.huskDefaults, ...(this.vt?.ai || {}) };
+    if (this.isMiniBoss) this.ai.poise = 120; // guardians trade through chip hits
     this.name = options.name || (this.isMiniBoss ? 'Cursed Executioner' : (this.vt?.name || 'Hollow Husk'));
     this.tint = options.tint || 0xa855f7; // guardian mini-boss glow colour
 
@@ -159,6 +179,23 @@ export class Husk {
     this._willFeint = false;
     this._windupShort = 0;
     this._defT = 0;
+    /* ---- AI layer state (agent:ashen-ai) ---- */
+    this.mode = 'patrol';        // patrol | investigate | hunt (orthogonal to state)
+    this._alertT = null;         // pending distance-scaled wake (null = none)
+    this._mem = { x: null, z: null, t: Infinity }; // last-known player position
+    this._aware = false;         // perception: something to hunt
+    this._seenPlayer = false;    // perception: eyes on target THIS frame
+    this._commitWait = 0;        // seconds blocked at the pack commit gate
+    this._poise = 0;            // accumulated stagger damage (meter)
+    this._poiseT = 0;           // seconds since last poise damage
+    this._cast = false;          // hexer: current windup/strike is a bolt cast
+    this._castCd = 0;            // hexer: recast timer
+    this._leaping = false;       // stalker: committed gap-leap in progress
+    this._leapCd = 0;            // stalker: leap cooldown
+    this._leapDur = 0;           // stalker: airtime for the current leap
+    this._bolts = [];            // live hexer projectiles
+    this._tg = null;             // lazy ground telegraph (disposed with entity)
+    registerSquadMember(this);   // pack registry (squad.js)
 
     this._mats = [];
     this.model.traverse((obj) => {
@@ -271,11 +308,26 @@ export class Husk {
   /**
    * Damage entry point (player attacks).
    * Returns true when the hit landed.
+   *
+   * Two AI-layer rules ride on top of the raw number (agent:ashen-ai):
+   *   • BACKSTAB — dir is attacker→target, so −dir points at the
+   *     attacker; if that direction sits behind our facing (dot with
+   *     forward < −0.2) the hit is a riposte: ×1.6 damage and an
+   *     unavoidable stagger (that's the reward for the positioning).
+   *   • POISE — hits accumulate a stagger meter while we telegraph.
+   *     A full meter breaks the WINDUP (interrupted mid-swing), but
+   *     STRIKE stays uninterruptible: hits landed must resolve.
    */
   takeDamage(amount, dirX, dirZ, knockback = 0) {
     if (this.dead) return false;
 
-    this.health -= amount;
+    // Backstab test: where is the attacker relative to our facing?
+    const fwX = Math.sin(this.facing);
+    const fwZ = Math.cos(this.facing);
+    const behind = (-dirX * fwX + -dirZ * fwZ) < -0.2;
+    const dmg = behind ? amount * 1.6 : amount;
+
+    this.health -= dmg;
     this.flashT = 0.12;
     this.knockbackDir = { x: dirX, z: dirZ };
     this.knockbackPower = knockback * (this.isMiniBoss ? 0.2 : this.cfg.knockbackResist);
@@ -288,8 +340,16 @@ export class Husk {
       return true;
     }
 
-    // Poise: windup and strike cannot be interrupted
-    if (this.state !== EnemyState.WINDUP && this.state !== EnemyState.STRIKE) {
+    // Poise meter: damage banks toward the break threshold; the bank
+    // drains if the pressure lets up (poiseRegen seconds of quiet).
+    this._poise += dmg;
+    this._poiseT = 0;
+    const poiseFull = this._poise >= (this.ai.poise || 30);
+    const strikeLocked = this.state === EnemyState.STRIKE && !behind;
+    const windupLocked = this.state === EnemyState.WINDUP && !poiseFull && !behind;
+    if (!strikeLocked && !windupLocked) {
+      if (poiseFull || behind) this._poise = 0; // the break consumes the meter
+      this._tg?.hide(); // interrupted mid-telegraph — kill the decal too
       this._setState(EnemyState.HIT);
     }
     return true;
@@ -309,7 +369,7 @@ export class Husk {
     const pz = this.position.z;
     for (const c of this.colliders) {
       const r = c.r || 0;
-      if (r < 2.0) continue; // small props — skip
+      if (r < 1.6) continue; // small props — skip (push-out handles them)
       const ox = c.x - px;
       const oz = c.z - pz;
       const along = ox * dx + oz * dz; // how far ahead along heading
@@ -326,14 +386,184 @@ export class Husk {
     return { x: dx, z: dz };
   }
 
+  /* ---- AI helpers (agent:ashen-ai) ---- */
+
+  /**
+   * Advance live hexer bolts. A hit resolves through player.takeDamage
+   * so guard / parry / hit-invuln rules stay in one place; terrain and
+   * wall impacts simply fizzle. Runs even on death frames (called before
+   * the dead branch) — a dying caster's last bolt still flies.
+   */
+  _updateBolts(dt, player) {
+    if (!this._bolts.length) return;
+    for (let i = this._bolts.length - 1; i >= 0; i -= 1) {
+      const b = this._bolts[i];
+      const r = b.update(dt, player, this.colliders);
+      if (r === 'hit') {
+        const d = b.dir();
+        player.takeDamage(this.cfg.boltDamage ?? 16, d.x, d.z, 2.2);
+        b.dispose();
+        this._bolts.splice(i, 1);
+      } else if (r === 'dead') {
+        b.dispose();
+        this._bolts.splice(i, 1);
+      }
+    }
+  }
+
+  /** Loose a bolt at the player with a light lead. bolt.js turn-caps the
+   *  homing, so sidesteps and rolls still beat it on reaction. */
+  _fireBolt(player) {
+    const cfg = this.cfg;
+    const y = terrainHeight(this.position.x, this.position.z) + 1.25;
+    const lead = 0.22; // seconds of player velocity to lead by
+    const v = player._velocity;
+    const tx = player.position.x + (v ? v.x * lead : 0);
+    const tz = player.position.z + (v ? v.z * lead : 0);
+    const dx = tx - this.position.x;
+    const dz = tz - this.position.z;
+    const l = Math.hypot(dx, dz) || 1;
+    this._bolts.push(spawnBolt(this._scene, {
+      x: this.position.x,
+      y,
+      z: this.position.z,
+      dirX: dx / l,
+      dirZ: dz / l,
+      speed: cfg.boltSpeed ?? 24,
+      color: cfg.boltColor ?? 0xb14cff,
+      turn: 3.0,
+      life: 3.2,
+      hitRadius: 1.05,
+    }));
+    this.hooks.onCast?.(); // optional hook — Engine may not provide it
+  }
+
+  /**
+   * Hexer ranged frame (agent:ashen-ai). Returns true when this call
+   * fully owns the frame's movement/decision (backpedal, cast channel
+   * or ring strafe); false → fall through to the shared melee logic.
+   *
+   * The warden's loop: hold the 4.2–15m ring → cast when the pack's
+   * single-telegraph budget is free → reposition laterally → recast.
+   * An estus sip inside LOS forces the recast clock to zero (never a
+   * free heal), and crowding inside minRange flips it to a backpedal
+   * with a point-blank shove as self-defence.
+   */
+  _hexerTick(dt, player, dist, dirX, dirZ, pack, healing) {
+    const cfg = this.cfg;
+    // Too close for comfort — backpedal while facing the threat FIRST
+    // (a warden never starts a 0.95s channel at sword's length).
+    if (dist < cfg.minRange) {
+      this._gait = 'walk';
+      const av = this._avoidColliders(-dirX, -dirZ);
+      const sp = cfg.chaseSpeed * 0.95;
+      this.position.x += av.x * sp * dt;
+      this.position.z += av.z * sp * dt;
+      const faceRate = dist < 1.4 ? 3 : 8;
+      this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, faceRate * dt));
+      // Emergency shove: self-defence swings ignore the ranged budget
+      // but still respect pack capacity (canCommit).
+      if (dist < cfg.attackRange && this.attackToken
+        && canCommit(this, pack, dist, this._commitWait)) {
+        this._commitWait = 0;
+        this._windupShort = 0;
+        this._windupJitter = 0;
+        this._willFeint = false;
+        this._setState(EnemyState.WINDUP);
+        this.hooks.onWindup?.();
+      }
+      return true;
+    }
+    if (dist > cfg.castRange) return false; // out of ring → shared approach
+    const los = hasLineOfSight(this, player.position.x, player.position.z);
+    // Estus punish: a visible sip forces the recast NOW — the only gates
+    // left are LOS and the pack's one-telegraph-at-a-time rule.
+    if (healing && los && !packCasting(this, pack)) this._castCd = 0;
+    if (los && this._castCd <= 0 && !packCasting(this, pack)) {
+      this._gait = 'walk';
+      if (this.stateT > 0.12) { // a beat to settle/turn before the channel
+        this._cast = true;
+        this._castCd = cfg.castCooldown * (0.9 + Math.random() * 0.4);
+        this._windupShort = cfg.castWindup;
+        this._windupJitter = (Math.random() - 0.5) * 0.14; // cadence variety
+        this._willFeint = false;
+        this._setState(EnemyState.WINDUP);
+        this.hooks.onWindup?.();
+      }
+      return true;
+    }
+    // In ring but not casting (cooldown or pack busy): strafe laterally
+    // with light radial correction toward preferredRange — the warden
+    // orbits at spell distance instead of standing in the fire.
+    this._gait = 'walk';
+    this._strafeFlipT -= dt;
+    if (this._strafeFlipT <= 0) {
+      this._strafeFlipT = 2.0 + Math.random() * 2.6;
+      this._strafeSide *= -1;
+    }
+    const tx = -dirZ * this._strafeSide;
+    const tz = dirX * this._strafeSide;
+    const radial = (dist - this.ai.preferredRange) * 0.7;
+    const mx = tx * 1.6 + dirX * radial;
+    const mz = tz * 1.6 + dirZ * radial;
+    const ml = Math.hypot(mx, mz) || 1;
+    const av = this._avoidColliders(mx / ml, mz / ml);
+    this.position.x += av.x * ml * dt;
+    this.position.z += av.z * ml * dt;
+    const faceRate = dist < 1.4 ? 3 : 8;
+    this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, faceRate * dt));
+    // Sidestep defense while waiting (the hexer's signature 0.4 dodge)
+    this._defT -= dt;
+    if (this._defT <= 0 && dist < 5 && player.state === PlayerState.ATTACKING
+      && Math.random() < this.ai.dodge * dt * 6) {
+      this._defT = 0.55;
+    }
+    if (this._defT > 0) {
+      this.position.x += -dirZ * this._strafeSide * 2.4 * dt;
+      this.position.z += dirX * this._strafeSide * 2.4 * dt;
+    }
+    return true;
+  }
+
+  /**
+   * Paint the ground decal for the current windup: hexer sigil at the
+   * player's feet, stalker leap travel-lane, melee swing wedge. Amber→red
+   * fill communicates time-left; the pulse rides the ember throb.
+   */
+  _paintWindup(total, player, dist) {
+    const tg = (this._tg = this._tg || new Telegraph(this._scene, `huskTg_${this.spawn.x | 0}_${this.spawn.z | 0}`));
+    const p = Math.min(1, this.stateT / Math.max(0.05, total));
+    const pulse = (Math.sin(this._shamble * 26) + 1) * 0.5;
+    if (this._cast) {
+      tg.showCircle(player.position.x, player.position.z, 1.5, p, pulse);
+    } else if (this._leaping) {
+      tg.showStrip(this.position.x, this.position.z, this.facing,
+        Math.min(dist, this.ai.leap.max), 1.7, p, pulse);
+    } else {
+      tg.showWedge(this.position.x, this.position.z, this.facing,
+        this.cfg.attackRange + 0.6, 0.55, p, pulse);
+    }
+  }
+
   update(dt, player, playerRadius) {
     const cfg = this.cfg;
     this.stateT += dt;
     this.flashT = Math.max(0, this.flashT - dt);
     this._shamble += dt;
     this._updateFlash();
+    this._player = player; // squad.js reads it for the estus-bypass check
+
+    /* ---- AI layer timers (agent:ashen-ai). Projectile updates run
+       BEFORE the death branch so a hexer's last bolt still resolves
+       against the player while the caster is collapsing. ---- */
+    this._poiseT += dt;
+    if (this._poiseT > (this.ai.poiseRegen || 1.3)) this._poise = 0;
+    this._castCd = Math.max(0, this._castCd - dt);
+    this._leapCd = Math.max(0, this._leapCd - dt);
+    this._updateBolts(dt, player);
 
     if (this.dead) {
+      this._tg?.hide();
       if (this.hpBar) this.hpBar.isVisible = false;
       // Keep driving the GLB: glb.update() is what completes crossfades.
       // Skipping it left the last live clip (Walk/Run) playing on the corpse
@@ -370,7 +600,9 @@ export class Husk {
     switch (this.state) {
       case EnemyState.IDLE: {
         // LEASH RETURN — after breaking off, walk back to our own spawn
-        // (vigil post) before normal aggro range applies again.
+        // (vigil post) before normal aggro range applies again. A far husk
+        // honours its leash FIRST: no wake logic may run mid-return, or an
+        // Engine alert → CHASE → strayed → IDLE loop would flap forever.
         const homeX = this.spawn.x - this.position.x;
         const homeZ = this.spawn.z - this.position.z;
         const homeD = Math.hypot(homeX, homeZ);
@@ -381,13 +613,39 @@ export class Husk {
           this.facing = lerpAngle(this.facing, Math.atan2(homeX, homeZ), Math.min(1, 8 * dt));
           break;
         }
-        // Grunts wake on plain proximity; an arena guardian (mini-boss)
-        // wakes only when the player steps INSIDE its ring — a heal or a
-        // stroll on the road 13m out must not start the fight.
+        // DELAYED SQUAD WAKE (squad.js): alert() queues a distance-scaled
+        // delay here. State stays IDLE the whole time, so Engine's token
+        // loop and HP-bar rules keep treating us as off-duty until the
+        // wake fires — a pack ripples awake instead of snapping as a hive.
+        if (this._alertT !== null) {
+          if (playerDead) {
+            this._alertT = null;
+            this.mode = 'patrol';
+            break;
+          }
+          const ax = (this._mem.x ?? player.position.x) - this.position.x;
+          const az = (this._mem.z ?? player.position.z) - this.position.z;
+          this.facing = lerpAngle(this.facing, Math.atan2(ax, az), Math.min(1, 5 * dt));
+          this._alertT -= dt;
+          if (this._alertT <= 0) {
+            this._alertT = null;
+            this.mode = 'hunt';
+            this._setState(EnemyState.CHASE);
+          }
+          break;
+        }
+        // SELF-PERCEPTION: wake on sight (cone + LOS), noise, or fresh
+        // memory — plain proximity aggro is gone, so approaching from
+        // behind works until you're seen, heard or touch-close. An arena
+        // guardian (mini-boss) instead wakes only when the player steps
+        // INSIDE its ring — a heal or a stroll on the road 13m out must
+        // not start the fight.
+        updatePerception(this, player, dt);
         const wakeOk = this.isMiniBoss
           ? pdArena < CONFIG.arena.sealRadius
-          : dist < cfg.aggroRange;
-        if (!playerDead && wakeOk) {
+          : (this._aware && !playerDead);
+        if (wakeOk) {
+          this.mode = 'hunt';
           this._setState(EnemyState.CHASE);
         }
         break;
@@ -395,6 +653,7 @@ export class Husk {
 
       case EnemyState.CHASE: {
         if (playerDead) {
+          this.mode = 'patrol';
           this._setState(EnemyState.IDLE);
           break;
         }
@@ -402,7 +661,8 @@ export class Husk {
         // the chase (release any attack token) and shambles home, then
         // re-aggros normally. A mini-boss guardian instead holds until
         // the player LEAVES the ring — it can't be led out of it either
-        // (physical ring clamp above).
+        // (physical ring clamp above). On break we also forget the trail:
+        // stale memory must not instant re-aggro us at the post.
         const leashX = this.spawn.x - this.position.x;
         const leashZ = this.spawn.z - this.position.z;
         const strayed = this.isMiniBoss
@@ -410,10 +670,56 @@ export class Husk {
           : Math.hypot(leashX, leashZ) > 25;
         if (strayed) {
           this.attackToken = false;
+          this.mode = 'patrol';
+          this._mem = { x: null, z: null, t: Infinity };
+          this._commitWait = 0;
+          this._tg?.hide();
           this._setState(EnemyState.IDLE);
           break;
         }
-        this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, 8 * dt));
+        // Perception each chase frame: keeps last-known memory fresh and
+        // decides whether we still have eyes on the target.
+        updatePerception(this, player, dt);
+        // Lost the trail for the full memory window → give up (mode
+        // returns to patrol; the IDLE leash branch walks us home).
+        if (!this._seenPlayer && memoryExpired(this)) {
+          this.attackToken = false;
+          this.mode = 'patrol';
+          this._commitWait = 0;
+          this._tg?.hide();
+          this._setState(EnemyState.IDLE);
+          break;
+        }
+        // "aware" = eyes on, or close enough that touch sells presence.
+        const aware = this._seenPlayer || dist < 3.4;
+        if (!aware) {
+          // INVESTIGATE — walk to the last-known spot. No combat while
+          // blind: we're guessing, not locking on (souls search behaviour).
+          this.mode = 'investigate';
+          this._gait = 'walk';
+          const gx = (this._mem.x ?? this.spawn.x) - this.position.x;
+          const gz = (this._mem.z ?? this.spawn.z) - this.position.z;
+          const gd = Math.hypot(gx, gz);
+          if (gd > 1.4) {
+            const iv = this._avoidColliders(gx / gd, gz / gd);
+            const sp = cfg.walkSpeed * 1.05;
+            this.position.x += iv.x * sp * dt;
+            this.position.z += iv.z * sp * dt;
+            this.facing = lerpAngle(this.facing, Math.atan2(iv.x, iv.z), Math.min(1, 6 * dt));
+          } else {
+            // Arrived at the search point and nothing's there — resume post.
+            this.attackToken = false;
+            this.mode = 'patrol';
+            this._setState(EnemyState.IDLE);
+          }
+          break;
+        }
+        this.mode = 'hunt';
+
+        // Face the target — turn-rate clamped, deadzoned at point-blank so
+        // passing through the player can't induce a spin.
+        const faceRate = dist < 1.4 ? 3 : 8;
+        this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, faceRate * dt));
         this._strafeFlipT -= dt;
         if (this._strafeFlipT <= 0) {
           this._strafeFlipT = 2.0 + Math.random() * 2.6;
@@ -422,6 +728,16 @@ export class Husk {
         const ai = this.ai;
         const healing = player.state === PlayerState.HEALING;
         const dodging = player.state === PlayerState.DODGING;
+        // Pack context, once per frame: commit capacity rules + which
+        // lane to hold while waiting our turn (squad.js).
+        const pack = packMates(this);
+        const side = pack.length ? openLaneSide(this, pack, player) : this._strafeSide;
+
+        /* ---- HEXER ranged loop (cast / backpedal / ring-strafe).
+           Only the ranged archetype returns true here — it owns the
+           whole frame's movement and decision. ---- */
+        if (ai.ranged && this._hexerTick(dt, player, dist, dirX, dirZ, pack, healing)) break;
+
         // Estus punish: a sip inside aggro range draws a rush — healing in
         // a pack's face is never free (per-variant chance, rate-based).
         this._healRush = healing && dist < cfg.aggroRange && Math.random() < ai.healPunish * dt * 4;
@@ -448,14 +764,35 @@ export class Husk {
         // `|| this._healRush` made a rushing husk sprint forever and never
         // commit, so punishing an estus flask never actually landed a hit.)
         if (dist > holdRange || (this._healRush && dist > cfg.attackRange)) {
+          /* ---- STALKER leap: committed gap-closer instead of the run.
+             Same token + capacity gate as a swing so a pack doesn't all
+             fly at once; the 4.2s cooldown keeps it a punctuation mark,
+             not a travel mode. ---- */
+          const leap = ai.leap;
+          if (leap && this.attackToken && this._leapCd <= 0
+            && dist >= leap.min && dist <= leap.max
+            && canCommit(this, pack, dist, this._commitWait)
+            && !packTelegraphing(this, pack, '_leaping')) {
+            this._commitWait = 0;
+            this._leaping = true;
+            this._leapCd = leap.cd;
+            this._windupShort = leap.windup;
+            this._leapDur = Math.min(0.8, dist / leap.speed + 0.14);
+            this._windupJitter = 0; // leap timing must match its lane strip
+            this._willFeint = false; // committed — no feint bail
+            this._gait = 'walk';
+            this._setState(EnemyState.WINDUP);
+            this.hooks.onWindup?.();
+            break;
+          }
           // Arc approach: blend in a sidestep so packs flank instead of
           // forming a conga line straight at the player (lane width is
           // per-husk, so a pack fans into an arc, not a wall).
           this._gait = 'run';
           let speed = dist > cfg.aggroRange * 0.5 ? cfg.chaseSpeed : cfg.walkSpeed;
           if (this._healRush) speed *= 1.4;
-          let ax = dirX + -dirZ * this._strafeSide * (0.25 + this._lane);
-          let az = dirZ + dirX * this._strafeSide * (0.25 + this._lane);
+          let ax = dirX + -dirZ * side * (0.25 + this._lane);
+          let az = dirZ + dirX * side * (0.25 + this._lane);
           if (!this.attackToken && ai.flanker && !healing) {
             // Flanker: steer to the point BEHIND the player (facing is
             // forward = (sin, cos)) while waiting for an attack token.
@@ -496,45 +833,78 @@ export class Husk {
             const fast = Math.max(cfg.windup * 0.5, 0.26);
             this._windupShort = this._windupShort ? Math.min(this._windupShort, fast) : fast;
           }
-          // Got an opening — commit to the swing (jittered windup so a
-          // pack doesn't telegraph in perfect sync). Feint profiles may
-          // fake the telegraph and reset the spacing instead.
+          // Got an opening — but the PACK decides if it's actually ours.
           if (this.stateT > 0.15) {
-            this._willFeint = !this._windupShort && Math.random() < ai.feint;
-            this._windupJitter = (Math.random() - 0.5) * 0.34;
-            this._setState(EnemyState.WINDUP);
-            this.hooks.onWindup?.();
+            if (!canCommit(this, pack, dist, this._commitWait)) {
+              // PACK MANNERS: a packmate owns our lane or is mid-swing —
+              // circle into the free slot instead of stacking a second
+              // hitbox on the same swing. Waited-time relaxes the gate
+              // after 1.2s so politeness can never soft-lock the pack.
+              this._commitWait += dt;
+              this._windupShort = 0; // don't carry a stale punish speed
+              const tx = -dirZ * side;
+              const tz = dirX * side;
+              const radial = (dist - cfg.attackRange) * 0.6;
+              const mx = tx * 1.7 + dirX * radial;
+              const mz = tz * 1.7 + dirZ * radial;
+              const ml = Math.hypot(mx, mz) || 1;
+              const av = this._avoidColliders(mx / ml, mz / ml);
+              this.position.x += av.x * ml * dt;
+              this.position.z += av.z * ml * dt;
+            } else {
+              // Lane free — commit to the swing (jittered windup so a pack
+              // doesn't telegraph in sync). Feint profiles may fake the
+              // telegraph and reset the spacing instead.
+              this._commitWait = 0;
+              this._willFeint = !this._windupShort && Math.random() < ai.feint;
+              this._windupJitter = (Math.random() - 0.5) * 0.34;
+              this._setState(EnemyState.WINDUP);
+              this.hooks.onWindup?.();
+            }
           }
         } else {
           // No attack token: circle at weapon range, waiting for a turn.
           this._gait = 'walk';
-          const tx = -dirZ * this._strafeSide;
-          const tz = dirX * this._strafeSide;
+          const tx = -dirZ * side;
+          const tz = dirX * side;
           const radial = (dist - holdRange) * 0.9;
-          this.position.x += (tx * 1.9 + dirX * radial) * dt;
-          this.position.z += (tz * 1.9 + dirZ * radial) * dt;
+          const mx = tx * 1.9 + dirX * radial;
+          const mz = tz * 1.9 + dirZ * radial;
+          const ml = Math.hypot(mx, mz) || 1;
+          const av = this._avoidColliders(mx / ml, mz / ml);
+          this.position.x += av.x * ml * dt;
+          this.position.z += av.z * ml * dt;
         }
         // Defensive side-dash (set above when the player committed).
         if (this._defT > 0) {
-          this.position.x += -dirZ * this._strafeSide * 2.6 * dt;
-          this.position.z += dirX * this._strafeSide * 2.6 * dt;
+          this.position.x += -dirZ * side * 2.6 * dt;
+          this.position.z += dirX * side * 2.6 * dt;
         }
         break;
       }
 
       case EnemyState.WINDUP: {
-        // Slow tracking — the telegraph is readable and dodgeable
-        this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, 2.2 * dt));
+        // Slow tracking — the telegraph is readable and dodgeable.
+        // Point-blank deadzone stops the classic orbit-spin when the
+        // player walks through the swing line.
+        const trackRate = dist < 1.4 ? 1.2 : 2.2;
+        this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, trackRate * dt));
+        const total = (this._windupShort || cfg.windup) + this._windupJitter;
         // Feint: bail out of the telegraph halfway and reset the spacing —
-        // players who swing at every windup eat fresh air.
+        // players who swing at every windup eat fresh air. (Casts and
+        // leaps set _windupShort, so they can never feint away.)
         if (this._willFeint && this.stateT >= cfg.windup * 0.45) {
           this._willFeint = false;
           this._windupShort = 0; // don't carry the roll-punish speed into a later swing
           this._strafeSide *= -1;
+          this._tg?.hide();
           this._setState(EnemyState.CHASE);
           break;
         }
-        if (this.stateT >= (this._windupShort || cfg.windup) + this._windupJitter) {
+        // Ground decal: fills across the windup, amber→red as it commits,
+        // so the zone reads both "where" and "when" (souls readability).
+        this._paintWindup(total, player, dist);
+        if (this.stateT >= total) {
           this._windupShort = 0;
           this.strikeDir = {
             x: Math.sin(this.facing),
@@ -548,22 +918,41 @@ export class Husk {
       }
 
       case EnemyState.STRIKE: {
-        // Lunge forward
-        this.position.x += this.strikeDir.x * 6.0 * dt;
-        this.position.z += this.strikeDir.z * 6.0 * dt;
+        /* ---- HEXER: loose the bolt instead of lunging. The projectile
+           resolves later in _updateBolts (it outlives this state). ---- */
+        if (this._cast) {
+          if (!this.strikeDidHit && this.stateT >= 0.06) {
+            this.strikeDidHit = true;
+            this._fireBolt(player);
+          }
+          if (this.stateT >= 0.16) {
+            this._tg?.hide();
+            this._setState(EnemyState.RECOVER);
+          }
+          break;
+        }
+        /* ---- STALKER leap: fast airborne bound with a wide landing
+           swipe (arc from the archetype spec, not the melee cone). ---- */
+        const leap = this._leaping ? this.ai.leap : null;
+        const spd = leap ? leap.speed : 6.0;
+        this.position.x += this.strikeDir.x * spd * dt;
+        this.position.z += this.strikeDir.z * spd * dt;
 
         // Single hit sample shortly into the strike
         if (!this.strikeDidHit && this.stateT >= 0.05) {
           this.strikeDidHit = true;
-          if (!playerDead && dist < cfg.attackRange + 0.55) {
+          const reach = cfg.attackRange + (leap ? 1.4 : 0.55);
+          if (!playerDead && dist < reach) {
             const toPlayerAngle = Math.atan2(dirX, dirZ);
             let angleDiff = Math.abs(toPlayerAngle - this.facing) % (Math.PI * 2);
             if (angleDiff > Math.PI) angleDiff = Math.PI * 2 - angleDiff;
-            if (angleDiff < 1.0 || dist < 0.8) {
-              const dmg = this.isMiniBoss ? 26 : cfg.attackDamage;
+            const arcOk = angleDiff < (leap ? leap.arc : 1.0) || dist < 0.8;
+            if (arcOk) {
+              const dmg = leap ? leap.damage : (this.isMiniBoss ? 26 : cfg.attackDamage);
               const res = player.takeDamage(dmg, dirX, dirZ, this.isMiniBoss ? 6.5 : 4.5);
               if (res === 'parry') {
                 // Staggered by player parry!
+                this._tg?.hide();
                 this._setState(EnemyState.HIT);
                 this.stateT = -1.2; // Extra stagger time
                 this.knockbackDir = { x: -dirX, z: -dirZ };
@@ -572,24 +961,34 @@ export class Husk {
             }
           }
         }
-        if (this.stateT >= cfg.active + 0.12) {
+        // Airtime caps the leap (plus an early landing if they closed in);
+        // melee keeps the original active window.
+        const dur = leap ? this._leapDur : cfg.active + 0.12;
+        if (this.stateT >= dur || (leap && dist < 1.3)) {
+          this._tg?.hide(); // decal dies with the swing
           this._setState(EnemyState.RECOVER);
         }
         break;
       }
 
-      case EnemyState.RECOVER:
-        if (this.stateT >= cfg.recover) {
+      case EnemyState.RECOVER: {
+        // Hexers recover slower off a channel — the cast is their whole
+        // turn; leaps land heavier than a swipe (staggered recovery).
+        const rec = this._cast ? cfg.castRecover : cfg.recover;
+        if (this.stateT >= rec) {
+          this._cast = false;
+          this._leaping = false;
           this._setState(EnemyState.COOLDOWN);
         }
         break;
+      }
 
       case EnemyState.COOLDOWN:
         // Circle out during recovery — a whiffed swing buys space, not a
         // free trading window. Aggressive profiles re-engage sooner.
         this.position.x += -dirZ * this._strafeSide * 1.1 * dt;
         this.position.z += dirX * this._strafeSide * 1.1 * dt;
-        this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, 8 * dt));
+        this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, (dist < 1.4 ? 3 : 8) * dt));
         {
           const cd = cfg.cooldown * (1.3 - this.ai.aggression) * this._atkCdScale;
           if (this.stateT >= cd) {
@@ -607,7 +1006,13 @@ export class Husk {
         }
         if (this.stateT >= HIT_RECOVER) {
           this.knockbackPower = 0;
-          this._setState(playerDead ? EnemyState.IDLE : EnemyState.CHASE);
+          if (playerDead) {
+            this.mode = 'patrol';
+            this._setState(EnemyState.IDLE);
+          } else {
+            this.mode = 'hunt';
+            this._setState(EnemyState.CHASE);
+          }
         }
         break;
       }
@@ -639,6 +1044,10 @@ export class Husk {
         break;
       case EnemyState.STRIKE:
       case EnemyState.WINDUP:
+        // Hexer casts ride the spell clip; everyone else swings. play()
+        // returns false when the rig has no matching clip, so the attack
+        // fallback below covers every other archetype automatically.
+        if (this._cast && this.glb.play('cast', { once: true, fade: 0.08 })) break;
         this.glb.play('attack', { once: true, fade: 0.06 });
         break;
       case EnemyState.CHASE:
@@ -877,15 +1286,31 @@ export class Husk {
   }
 
   /** Group aggro (CONFIG.ai.huskGroupAggro): a screaming neighbour
-   *  pulls this one off its vigil straight into the chase. */
+   *  pulls this one off its vigil — but through a DISTANCE-SCALED
+   *  wake delay (squad.js), so packs ripple awake as individuals
+   *  noticing instead of snapping as a hive mind. State stays IDLE
+   *  during the delay; IDLE branch counts it down. */
   alert() {
-    if (this.dead || this.state !== EnemyState.IDLE) return;
-    this._setState(EnemyState.CHASE);
+    if (this.dead || this.state !== EnemyState.IDLE || this._alertT !== null) return;
+    // A husk mid-leash-return (far from its post) honours the leash
+    // instead: CHASE would break instantly (>25m) and Engine's per-frame
+    // alert would flap us IDLE↔CHASE forever.
+    const homeD = Math.hypot(this.spawn.x - this.position.x, this.spawn.z - this.position.z);
+    if (homeD > 20) return;
+    this.mode = 'investigate';
+    this._alertT = wakeDelay(this);
   }
 
   /** Stop attacking (world calm after the boss falls). */
   calm() {
     if (this.dead) return;
+    this.mode = 'patrol';
+    this._alertT = null;
+    this._mem = { x: null, z: null, t: Infinity };
+    this._commitWait = 0;
+    this._cast = false;
+    this._leaping = false;
+    this._tg?.hide();
     this._setState(EnemyState.IDLE);
   }
 
@@ -907,6 +1332,25 @@ export class Husk {
     this._windupShort = 0;
     this._defT = 0;
     this._healRush = false;
+    // AI layer: forget the trail, pending wake, poise bank, cast/leap
+    // commitments; any live bolt fizzles with the rest (dispose() below
+    // catches anything the entity teardown still owns).
+    this.mode = 'patrol';
+    this._alertT = null;
+    this._mem = { x: null, z: null, t: Infinity };
+    this._aware = false;
+    this._seenPlayer = false;
+    this._commitWait = 0;
+    this._poise = 0;
+    this._poiseT = 0;
+    this._cast = false;
+    this._castCd = 0;
+    this._leaping = false;
+    this._leapCd = 0;
+    this._leapDur = 0;
+    this._tg?.hide();
+    for (const b of this._bolts) b.dispose();
+    this._bolts.length = 0;
     this.model.rotation.set(0, this.facing - Math.PI, 0); // match _syncModel (net visual = facing)
     this.model.position.set(this.position.x, 0, this.position.z);
     this.model.setEnabled(true);
@@ -921,6 +1365,11 @@ export class Husk {
 
   /** Remove from the scene and free GPU buffers. */
   dispose() {
+    unregisterSquadMember(this); // pack registry (squad.js)
+    this._tg?.dispose();         // ground telegraph meshes + material
+    this._tg = null;
+    for (const b of this._bolts) b.dispose();
+    this._bolts.length = 0;
     this.model.traverse((obj) => {
       if (obj instanceof Mesh) obj.dispose(false, true); // geometry + materials
     });

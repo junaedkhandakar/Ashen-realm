@@ -212,7 +212,7 @@ export const CONFIG = {
     spawns: [
       /* Graveyard cluster — north-west */
       { x: -56, z: -30, type: 'stalker' },
-      { x: -44, z: -46 },
+      { x: -44, z: -46, type: 'hexer' }, /* ==== AI (agent:ashen-ai): ranged warden retag ==== */
       { x: -66, z: -18, type: 'stalker' },
       /* Gallows cluster — south-east */
       { x: 58, z: 34, type: 'brute' },
@@ -221,15 +221,15 @@ export const CONFIG = {
       /* Hamlet cluster — south-west */
       { x: -50, z: 52, type: 'brute' },
       { x: -66, z: 32 },
-      { x: -36, z: 64 },
+      { x: -36, z: 64, type: 'hexer' }, /* ==== AI (agent:ashen-ai): ranged warden retag ==== */
       /* Roadside pair — north-east spur */
       { x: 26, z: -8, type: 'stalker' },
-      { x: 34, z: -18 },
+      { x: 34, z: -18, type: 'hexer' }, /* ==== AI (agent:ashen-ai): ranged warden retag ==== */
       /* Roadside pair — pilgrim spine, north road */
-      { x: -10, z: -70 },
+      { x: -10, z: -70, type: 'hexer' }, /* ==== AI (agent:ashen-ai): ranged warden retag ==== */
       { x: 9, z: -84, type: 'stalker' },
       /* Rune-plaza ruins */
-      { x: -19, z: 11 },
+      { x: -19, z: 11, type: 'hexer' }, /* ==== AI (agent:ashen-ai): ranged warden retag ==== */
       { x: 14, z: -6 },
       /* Great-gate sentry */
       { x: -13, z: -100, type: 'brute' },

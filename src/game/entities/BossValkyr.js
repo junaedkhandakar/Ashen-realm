@@ -23,6 +23,15 @@ import { CONFIG, PlayerState, threatMults } from '../config.js';
 import { Progress } from '../systems/Progress.js';
 import { loadGlbActor, loadGlbProp } from './GlbActor.js';
 import { resolveCircleColliders, separateCircles } from '../systems/collision.js';
+import { terrainHeight } from '../systems/terrain.js';
+import { spawnBolt } from '../ai/bolt.js';
+import { Telegraph } from '../ai/telegraph.js';
+import {
+  BossMemory,
+  CHAIN_RULES,
+  hesitationDelay,
+  showBossTelegraph,
+} from '../ai/bossKit.js';
 
 function lerpAngle(a, b, t) {
   let d = (b - a) % (Math.PI * 2);
@@ -84,6 +93,21 @@ function facadeMat(m) {
   return m;
 }
 
+/* ---- Valkyr's moveset table (agent:ashen-ai) — telegraph shapes +
+   strike numbers for every attack the state machine can pick.
+   `bolt: true` means the strike LOOSES projectiles through ai/bolt.js
+   instead of sampling a melee hit; `kind` drives the ground-decal
+   dispatcher (undefined → swing wedge, 'lunge'/'thrust' → travel
+   strip, 'quake' → radial circle — sweep_dance spins 360°, so its
+   danger zone IS a circle and its hit test is distance-only). ---- */
+const VALKYR_MOVES = {
+  cross_scythe: { damage: 24, range: 3.4, arc: 1.2, speed: 6.5, dur: 0.24 },
+  sky_lunge: { damage: 26, range: 4.2, arc: 0.5, speed: 9.5, dur: 0.38, kind: 'lunge' },
+  weave_bolt: { damage: 15, range: 15, arc: 0.6, speed: 0, dur: 0.3, kind: 'thrust', bolt: true },
+  sweep_dance: { damage: 22, range: 3.8, arc: Math.PI, speed: 5.5, dur: 0.5, kind: 'quake' },
+  bolt_volley: { damage: 13, range: 15, arc: 0.6, speed: 0, dur: 0.4, kind: 'thrust', bolt: true, phase: 2 },
+};
+
 export class BossValkyr {
   constructor(scene, colliders, hooks = {}) {
     this.scene = scene;
@@ -125,6 +149,15 @@ export class BossValkyr {
     this._strafeSide = Math.random() < 0.5 ? -1 : 1;
     this._strafeFlipT = 1.6 + Math.random() * 2;
     this._teleported = false;
+    // AI layer (agent:ashen-ai): player memory (heal/roll/whiff reads +
+    // pressure counters), combo-string bookkeeping, sweep-dance spin
+    // offset and the live weave-bolt projectiles.
+    this._mem = new BossMemory();
+    this._tg = null;         // lazy Telegraph — windup ground decals
+    this._desyncT = 0;       // forced retreat flag (anti-chain-lock)
+    this._breatherT = 0;     // forced pause after a full combo string
+    this._spinOffset = 0;    // sweep-dance whirl (radians)
+    this._bolts = [];        // live { b, dmg } projectiles
 
     /* ---- Procedural dark-fantasy rig — VALKYR, 2.8m ashen wraith.
        Legless hovering figure: open-bottom cone robe with a tattered
@@ -403,13 +436,24 @@ export class BossValkyr {
     const g = this.glb;
     if (!g) return;
     g.update(dt);
+    // Sweep-dance owns the spin; any other state resets it so an
+    // interrupted whirl can't leave the model parked mid-rotation.
+    if (this.state !== 'strike' || this._currentAttack !== 'sweep_dance') {
+      this._spinOffset = 0;
+    }
     switch (this.state) {
       case 'windup':
         g.play('combatIdle', { fade: 0.14 });
         break;
       case 'strike':
-        g.play(this._currentAttack === 'sky_lunge' ? 'lunge' : 'attack',
-          { once: true, fade: 0.05, timeScale: 1.35 });
+        // Bolt casts ride the spell clip; the lunge keeps its own;
+        // cross_scythe + sweep_dance share the horizontal slice.
+        g.play(
+          this._currentAttack === 'sky_lunge' ? 'lunge'
+            : this._currentAttack === 'weave_bolt' || this._currentAttack === 'bolt_volley' ? 'spell'
+              : 'attack',
+          { once: true, fade: 0.05, timeScale: 1.35 }
+        );
         break;
       case 'recover':
       case 'cooldown':
@@ -472,6 +516,7 @@ export class BossValkyr {
 
     this.health -= amount;
     this.flashT = 0.12;
+    this._mem.noteHitOnUs(); // feeds the desync backstep + whiff windows
 
     if (this.health <= 0) {
       this.health = 0;
@@ -487,11 +532,17 @@ export class BossValkyr {
       this.cyanMaterial.emissive.setHex(0x38bdf8);
       this.cyanMaterial.emissiveIntensity = 2.4;
       this._setGlbAccent();
+      this._tg?.hide();      // a decal must not outlive the cutscene
+      this._mem.ourChain = 0;
+      this._breatherT = 0;
+      this._desyncT = 0;
       this.hooks.onPhase2?.(this);
       this.hooks.onRoar?.();
     }
 
     if (amount >= 32 && this.state !== 'windup') {
+      this._tg?.hide(); // interrupted mid-telegraph — kill the decal too
+      this._spinOffset = 0; // interrupted mid-spin — snap visual upright
       this._setState('hit');
     }
     return true;
@@ -511,6 +562,9 @@ export class BossValkyr {
     this._idleT += dt;
     this.flashT = Math.max(0, this.flashT - dt);
     this._updateFlash();
+    // Live weave-bolts advance even on death frames (called before the
+    // dead branch) — a dying weaver's last volley still flies.
+    this._updateBolts(dt, player);
 
     if (this.dead) {
       if (this.glb) {
@@ -543,6 +597,23 @@ export class BossValkyr {
     // Player distance from the ARENA CENTRE: wake/leash tests ask "did
     // you step into the ring", never "are you near the boss".
     const pdArena = Math.hypot(player.position.x - this.spawn.x, player.position.z - this.spawn.z);
+
+    // AI memory (ai/bossKit.js): edge-detect heal/roll/swing + pressure.
+    this._mem.update(dt, player);
+
+    // Anti-chain-lock desync: three unanswered hits means the player
+    // owns this exchange — weave away instead of eating stagger #4
+    // (souls bosses disengage when they're losing).
+    if (
+      !playerDead && this._mem.wantsDesync()
+      && (this.state === 'chase' || this.state === 'recover')
+    ) {
+      this._mem.hitsOnUs = 0; // consume the trigger
+      this._desyncT = 0.55;
+      this._tg?.hide();
+      this._backstepDir = { x: -dirX, z: -dirZ };
+      this._setState('backstep');
+    }
 
     // Floating hover animation
     this.model.position.y = 0.25 + Math.sin(this._idleT * 2.5) * 0.15;
@@ -581,31 +652,58 @@ export class BossValkyr {
           break;
         }
         if (dist > 3.0) {
+          // Estus punish: a visible sip turns the approach into a rush —
+          // healing in the weaver's face is never free.
+          const spd = this._mem.healing ? speed * 1.5 : speed;
           // Sidestep-blend approach — never a straight line
           const ax = dirX + -dirZ * this._strafeSide * 0.45;
           const az = dirZ + dirX * this._strafeSide * 0.45;
           const al = Math.hypot(ax, az) || 1;
-          this.position.x += (ax / al) * speed * dt;
-          this.position.z += (az / al) * speed * dt;
-        } else if (this.stateT > 0.15) {
-          // In reach: usually cut, sometimes drift back to re-space
-          if (Math.random() < CONFIG.ai.bossBackstepChance) {
-            this._backstepDir = { x: -dirX, z: -dirZ };
-            this._setState('backstep');
-          } else {
+          this.position.x += (ax / al) * spd * dt;
+          this.position.z += (az / al) * spd * dt;
+          // Ranged harass: from mid range she may stop the approach and
+          // weave a bolt instead — the weaver controls spacing (the
+          // far pool carries weave_bolt / phase-2 bolt_volley).
+          if (
+            dist > 5.0 && this.stateT > 0.4
+            && Math.random() < dt * (this.phase === 2 ? 1.7 : 1.1)
+          ) {
             this._pickAttack(dist);
+          }
+        } else {
+          // BossMemory openings (ai/bossKit.js): a visible estus sip, an
+          // ending roll (i-frames gone) or a whiffed swing collapse the
+          // approach delay and skip the backstep bait — punish it.
+          const mem = this._mem;
+          const opening = mem.healPunish(dist, 6.0)
+            || mem.rollPunish(dist, 5.0)
+            || mem.whiffPunish(dist, 4.4);
+          if (this.stateT > (opening ? 0.05 : 0.15)) {
+            // In reach: usually cut, sometimes drift back to re-space
+            if (!opening && Math.random() < CONFIG.ai.bossBackstepChance) {
+              this._backstepDir = { x: -dirX, z: -dirZ };
+              this._setState('backstep');
+            } else {
+              this._pickAttack(dist, false, opening);
+            }
           }
         }
         break;
 
-      case 'backstep':
-        this.position.x += this._backstepDir.x * 3.6 * dt;
-        this.position.z += this._backstepDir.z * 3.6 * dt;
+      case 'backstep': {
+        // Graceful drift out of range while keeping eyes on the player;
+        // a desync retreat (anti-chain-lock) runs longer and faster.
+        const desync = this._desyncT > 0;
+        const spd = desync ? 5.0 : 3.6;
+        this.position.x += this._backstepDir.x * spd * dt;
+        this.position.z += this._backstepDir.z * spd * dt;
         this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, 8 * dt));
-        if (this.stateT >= 0.3) {
+        if (this.stateT >= (desync ? 0.55 : 0.3)) {
+          this._desyncT = 0;
           this._setState('chase');
         }
         break;
+      }
 
       case 'teleport': {
         // Dissolve into embers, re-weave flanking the player
@@ -627,22 +725,46 @@ export class BossValkyr {
           );
         }
         if (this.stateT >= 0.42) {
-          this._setState('chase');
+          // Phase 2 ambush: reappear and cut IMMEDIATELY — no windup, so
+          // the weave is a threat, not just travel. The read is "on
+          // rhythm": dodge the instant she solidifies.
+          if (this.phase === 2 && !playerDead && Math.random() < 0.75) {
+            this._currentAttack = 'cross_scythe';
+            this._strikeDidHit = false;
+            this._strikeDir = { x: Math.sin(this.facing), z: Math.cos(this.facing) };
+            this._strikeSpeed = VALKYR_MOVES.cross_scythe.speed;
+            this._setState('strike');
+            this.hooks.onStrike?.('cross_scythe');
+          } else {
+            this._setState('chase');
+          }
         }
         break;
       }
 
       case 'windup': {
-        const base = this._currentAttack === 'sky_lunge' ? 0.7 : 0.55;
-        const windupTime = (base + this._windupDelay) * (this.phase === 2 ? 0.85 : 1);
-        // Tracks for the early windup only — readable and dodgeable
-        if (this.stateT < windupTime * 0.6) {
+        const base = this._windupBase();
+        const p2Mult = this.phase === 2 ? 0.85 : 1;
+        const windupTime = (base + this._windupDelay) * p2Mult;
+        // Track during the EARLY windup only — the cut sits at 0.6×base
+        // (not the delayed total), so a hesitation hold freezes tracking
+        // and the swing arrives late against a dodge timed to the
+        // original cadence.
+        if (this.stateT < base * 0.6 * p2Mult) {
           this.facing = lerpAngle(this.facing, Math.atan2(dirX, dirZ), Math.min(1, 4 * dt));
         }
+        // Ground decal: swing wedge / lunge strip / bolt channel /
+        // sweep-dance circle — amber→red fill communicates danger zone
+        // AND time-to-release.
+        if (!this._tg) this._tg = new Telegraph(this.scene, 'valkyrTg');
+        const pulse = (Math.sin(this._idleT * 26) + 1) * 0.5;
+        showBossTelegraph(this._tg, this,
+          VALKYR_MOVES[this._currentAttack] || VALKYR_MOVES.cross_scythe,
+          Math.min(this.stateT / Math.max(0.05, windupTime), 1), pulse);
         if (this.stateT >= windupTime) {
           this._strikeDidHit = false;
           this._strikeDir = { x: Math.sin(this.facing), z: Math.cos(this.facing) };
-          this._strikeSpeed = this._currentAttack === 'sky_lunge' ? 9.5 : 6.5;
+          this._strikeSpeed = (VALKYR_MOVES[this._currentAttack] || VALKYR_MOVES.cross_scythe).speed;
           this._setState('strike');
           this.hooks.onStrike?.(this._currentAttack);
         }
@@ -650,35 +772,70 @@ export class BossValkyr {
       }
 
       case 'strike': {
-        // Scythe cut, or a lunging dash-thrust
+        const move = VALKYR_MOVES[this._currentAttack] || VALKYR_MOVES.cross_scythe;
         this.position.x += this._strikeDir.x * this._strikeSpeed * dt;
         this.position.z += this._strikeDir.z * this._strikeSpeed * dt;
+
+        // Sweep-dance whirl: spin the visual through a full revolution
+        // while the radial hit test below covers every side.
+        if (this._currentAttack === 'sweep_dance') {
+          const p = Math.min(this.stateT / move.dur, 1);
+          this._spinOffset = Math.PI * 2 * easeInOut(p);
+        }
+
+        // Ranged casts loose bolts instead of sampling a melee hit —
+        // the projectile resolves later in _updateBolts (it outlives
+        // this state), damage applies through player.takeDamage so
+        // guard/parry/i-frame rules stay in one place.
+        if (move.bolt) {
+          if (!this._strikeDidHit && this.stateT >= 0.1) {
+            this._strikeDidHit = true;
+            this._fireBolts(player, this._currentAttack === 'bolt_volley' ? 3 : 1, move.damage);
+          }
+          if (this.stateT >= move.dur) {
+            this._tg?.hide(); // channel decal dies with the cast
+            if (this._mem.ourChain >= CHAIN_RULES.maxString) {
+              this._breatherT = this._mem.breather();
+            }
+            this._setState('recover');
+          }
+          break;
+        }
 
         // Resample the hit every frame until it lands or the window closes
         // (was: one sample at 0.06s, which consumed sky_lunge's only chance
         // 0.57m into a 9.5m/s dash — the gap-close always whiffed).
-        const strikeDur = this._currentAttack === 'sky_lunge' ? 0.38 : 0.24;
+        const strikeDur = move.dur;
         if (!this._strikeDidHit && this.stateT >= 0.06 && this.stateT < strikeDur) {
-          const range = this._currentAttack === 'sky_lunge' ? 4.2 : 3.4;
-          const dmg = this._currentAttack === 'sky_lunge' ? 26 : 24;
-          if (!playerDead && dist < range) {
+          if (!playerDead && dist < move.range) {
             // Hit only if the cut actually faces the target (same arc test
-            // as Boss/Husk) — stepping behind the weaver whiffs.
-            const arc = this._currentAttack === 'sky_lunge' ? 0.5 : 1.2;
+            // as Boss/Husk) — stepping behind the weaver whiffs. The
+            // sweep-dance is radial (kind 'quake'): distance only.
             const toPlayerAngle = Math.atan2(dirX, dirZ);
             let angleDiff = Math.abs(toPlayerAngle - this.facing) % (Math.PI * 2);
             if (angleDiff > Math.PI) angleDiff = Math.PI * 2 - angleDiff;
-            if (angleDiff < arc || dist < 1.0) {
+            const arcOk = move.kind === 'quake' || angleDiff < move.arc || dist < 1.0;
+            if (arcOk) {
               this._strikeDidHit = true; // latch only once it connects
-              const res = player.takeDamage(dmg, dirX, dirZ, 5.0);
+              const res = player.takeDamage(move.damage, dirX, dirZ, 5.0);
               if (res === 'parry') {
+                this._tg?.hide();
+                this._spinOffset = 0;
                 this._setState('hit');
                 this.stateT = -0.8;
+              } else if (res) {
+                this._mem.noteLanded(); // string + pressure bookkeeping
               }
             }
           }
         }
         if (this.stateT >= strikeDur) {
+          this._tg?.hide(); // decal dies with the swing
+          // A FULL combo string (3 landed hits) forces a real breather —
+          // bosses commit, then reset; they don't true-combo you down.
+          if (this._mem.ourChain >= CHAIN_RULES.maxString) {
+            this._breatherT = this._mem.breather();
+          }
           this._setState('recover');
         }
         break;
@@ -690,12 +847,20 @@ export class BossValkyr {
         if (this.player?.state === PlayerState.HEALING) {
           rec = Math.max(0.1, rec - CONFIG.ai.bossPunishDelay);
         }
-        if (this.stateT >= rec) {
-          // Combo pressure: chain a follow-up instead of resetting
+        // Forced breather after a FULL string is a floor over recovery.
+        if (this.stateT >= Math.max(rec, this._breatherT)) {
+          this._breatherT = 0;
+          // Combo pressure: chain a follow-up instead of resetting — but
+          // only while the string has attacks left (CHAIN_RULES).
           const comboChance = this.phase === 2 ? 0.55 : 0.3;
-          if (!playerDead && dist < 5.5 && Math.random() < comboChance) {
+          if (
+            !playerDead && dist < 5.5 && this._mem.canExtendString()
+            && Math.random() < comboChance
+          ) {
             this._pickAttack(dist, true);
           } else {
+            this._mem.ourChain = 0; // string over — back to neutral
+            this._tg?.hide();
             this._setState('chase');
           }
         }
@@ -741,18 +906,121 @@ export class BossValkyr {
     }
   }
 
-  _pickAttack(dist = 3, chained = false) {
+  _pickAttack(dist = 3, chained = false, opening = false) {
+    const mem = this._mem;
+    // Anti-true-combo: never START a fresh string while the player is
+    // still reeling from our last hit — hold pressure instead (an
+    // in-flight string may still extend; that IS the combo).
+    if (mem.ourChain === 0 && this.player?.state === PlayerState.HIT) {
+      this._setState('chase');
+      return;
+    }
     this._attackCount += 1;
-    // Range-appropriate cuts — the long lunging thrust punishes mid-range
+    // Range-appropriate tools — the long lunge and the weave-bolt
+    // punish mid/far range; the close pool carries the cross_scythe
+    // strings, the 360° sweep-dance and (phase 2) the bolt volley.
+    const p2 = this.phase === 2;
     let pool;
-    if (dist > 5.5) pool = ['sky_lunge', 'sky_lunge', 'cross_scythe'];
-    else if (this.phase === 2) pool = ['cross_scythe', 'cross_scythe', 'sky_lunge'];
-    else pool = ['cross_scythe', 'cross_scythe'];
+    if (dist > 5.5) {
+      pool = p2 ? ['sky_lunge', 'weave_bolt', 'bolt_volley', 'weave_bolt']
+        : ['sky_lunge', 'weave_bolt', 'cross_scythe'];
+    } else if (dist > 3.0) {
+      pool = p2 ? ['cross_scythe', 'sky_lunge', 'sweep_dance', 'weave_bolt']
+        : ['cross_scythe', 'sky_lunge', 'sweep_dance'];
+    } else {
+      pool = p2 ? ['cross_scythe', 'cross_scythe', 'sweep_dance', 'sky_lunge']
+        : ['cross_scythe', 'cross_scythe', 'sweep_dance'];
+    }
+    pool = pool.filter((k) => {
+      const m = VALKYR_MOVES[k];
+      return m && (m.phase !== 2 || p2);
+    });
+    if (!pool.length) pool = ['cross_scythe'];
+    // Estus punish: commit to the gap-closer — a sip mid-fight costs
+    // distance AND health, never just flask charges.
+    if (opening && mem.healing) {
+      const gap = pool.filter((k) => k === 'sky_lunge');
+      if (gap.length) pool = gap;
+    }
     this._currentAttack = pool[(Math.random() * pool.length) | 0];
-    // Mixup: hold the windup to punish panic rolls
-    this._windupDelay = Math.random() < 0.3 ? 0.2 + Math.random() * 0.18 : 0;
+    // Hesitation (ai/bossKit): variable windup holds desync dodge timing
+    // from muscle memory; chained follow-ups come out quicker.
+    this._windupDelay = opening ? 0 : hesitationDelay(this._windupBase(), this.phase);
     if (chained) this._windupDelay *= 0.5; // combos come out quicker
     this._setState('windup');
+  }
+
+  /**
+   * Base windup per attack (agent:ashen-ai) — one table for the state
+   * machine AND the hesitation draw, so a delayed release always
+   * delays against the right base number.
+   */
+  _windupBase() {
+    switch (this._currentAttack) {
+      case 'sky_lunge': return 0.7;
+      case 'weave_bolt': return 0.6;
+      case 'bolt_volley': return 0.85;
+      case 'sweep_dance': return 0.62;
+      default: return 0.55; // cross_scythe
+    }
+  }
+
+  /**
+   * Advance live weave-bolts. A hit resolves through player.takeDamage
+   * so guard / parry / hit-invuln rules stay in one place; terrain and
+   * wall impacts simply fizzle.
+   */
+  _updateBolts(dt, player) {
+    if (!this._bolts.length) return;
+    for (let i = this._bolts.length - 1; i >= 0; i -= 1) {
+      const e = this._bolts[i];
+      const r = e.b.update(dt, player, this.colliders);
+      if (r === 'hit') {
+        const d = e.b.dir();
+        const res = player.takeDamage(e.dmg, d.x, d.z, 2.2);
+        // A landed bolt counts as a landed hit for the string/pressure
+        // bookkeeping (a parried or i-framed one does not).
+        if (res && res !== 'parry') this._mem.noteLanded();
+        e.b.dispose();
+        this._bolts.splice(i, 1);
+      } else if (r === 'dead') {
+        e.b.dispose();
+        this._bolts.splice(i, 1);
+      }
+    }
+  }
+
+  /**
+   * Loose 1 (weave) or 3 (volley fan) cyan bolts with a light lead.
+   * bolt.js turn-caps the homing, so sidesteps and rolls still beat
+   * it on reaction — a bolt you cannot dodge feels like cheating.
+   */
+  _fireBolts(player, count, damage) {
+    const y = terrainHeight(this.position.x, this.position.z) + 1.35;
+    const lead = 0.2; // seconds of player velocity to lead by
+    const v = player._velocity;
+    const tx = player.position.x + (v ? v.x * lead : 0);
+    const tz = player.position.z + (v ? v.z * lead : 0);
+    const baseA = Math.atan2(tx - this.position.x, tz - this.position.z);
+    for (let i = 0; i < count; i += 1) {
+      const spread = count === 1 ? 0 : (i - (count - 1) / 2) * 0.24;
+      const a = baseA + spread;
+      this._bolts.push({
+        b: spawnBolt(this.scene, {
+          x: this.position.x,
+          y,
+          z: this.position.z,
+          dirX: Math.sin(a),
+          dirZ: Math.cos(a),
+          speed: this.phase === 2 ? 27 : 24,
+          color: this.phase === 2 ? 0x38bdf8 : 0x06b6d4,
+          turn: 3.2,
+          life: 3.0,
+          hitRadius: 1.0,
+        }),
+        dmg: damage,
+      });
+    }
   }
 
   _updateDead(dt) {
@@ -779,6 +1047,11 @@ export class BossValkyr {
     const P = this.parts;
     const t = this._idleT;
     const p2 = this.phase === 2;
+    // Sweep-dance owns the spin (set in update()); any other state
+    // resets it so an interrupted whirl can't park the model crooked.
+    if (this.state !== 'strike' || this._currentAttack !== 'sweep_dance') {
+      this._spinOffset = 0;
+    }
 
     // Explicit baselines so no state leaks rotation into the next
     // (X/Y rotation terms sign-flipped vs the Three rig — port conventions §2)
@@ -892,8 +1165,9 @@ export class BossValkyr {
 
   _syncModel() {
     this.model.position.set(this.position.x, this.model.position.y, this.position.z);
-    // Boss GLB authored -Z (offset π): face `facing` via model.rotation.y = facing − π.
-    this.model.rotation.y = this.facing - Math.PI;
+    // Boss GLB authored -Z (offset π): face `facing` via model.rotation.y = facing − π,
+    // then layer the sweep-dance whirl (−spin keeps the original rotation direction).
+    this.model.rotation.y = this.facing - Math.PI - (this._spinOffset || 0);
     this.shadow.position.set(this.position.x, 0.013, this.position.z);
   }
 
@@ -910,6 +1184,16 @@ export class BossValkyr {
     this._deathT = 0;
     this._windupDelay = 0;
     this._teleported = false;
+    // AI layer: forget pressure counters, combo string, pending
+    // backstep/breather/spin and hide any live ground decal; any live
+    // weave-bolt fizzles with the rest (dispose() catches leftovers).
+    this._mem.reset();
+    this._tg?.hide();
+    this._desyncT = 0;
+    this._breatherT = 0;
+    this._spinOffset = 0;
+    for (const e of this._bolts) e.b.dispose();
+    this._bolts.length = 0;
     this.flashT = 0;
     this._flashing = false;
     this.model.setEnabled(true);
@@ -929,6 +1213,10 @@ export class BossValkyr {
   }
 
   dispose() {
+    this._tg?.dispose(); // windup ground decals + shared material
+    this._tg = null;
+    for (const e of this._bolts) e.b.dispose(); // live weave-bolts
+    this._bolts.length = 0;
     if (this.glb) this.glb.dispose();
     this.model.traverse((obj) => {
       if (obj instanceof Mesh) obj.dispose(false, true); // covers geometry + materials

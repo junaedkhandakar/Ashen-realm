@@ -172,6 +172,30 @@ export function GameSettings({ settings, onChange, onBack }) {
           <em>{Math.round(settings.masterVolume * 100)}%</em>
         </label>
 
+        {/* Per-bus mix — every value reaches AudioManager via
+            engine.updateSettings → applySettings (see docs/INTEGRATION.md). */}
+        {[
+          ['musicVolume', 'Music'],
+          ['sfxVolume', 'Sound Effects'],
+          ['ambienceVolume', 'Ambience'],
+          ['uiVolume', 'Interface'],
+          ['reverb', 'Reverb'],
+        ].map(([key, label]) => (
+          <label className="ash-setting" key={key}>
+            <span>{label}</span>
+            <input
+              type="range"
+              min="0"
+              max={key === 'reverb' ? '2' : '1'}
+              step="0.01"
+              value={settings[key]}
+              onChange={(e) => set(key, Number(e.target.value))}
+              aria-label={label}
+            />
+            <em>{Math.round(settings[key] * 100)}%</em>
+          </label>
+        ))}
+
         <label className="ash-setting">
           <span>Camera Sensitivity</span>
           <input
@@ -199,7 +223,7 @@ export function GameSettings({ settings, onChange, onBack }) {
         <div className="ash-setting ash-setting-row">
           <span>Quality</span>
           <div className="ash-segmented" role="radiogroup" aria-label="Quality">
-            {['low', 'high'].map((q) => (
+            {['low', 'medium', 'high'].map((q) => (
               <button
                 key={q}
                 type="button"
@@ -208,7 +232,7 @@ export function GameSettings({ settings, onChange, onBack }) {
                 className={`ash-seg ${settings.quality === q ? 'ash-seg-active' : ''}`}
                 onClick={() => set('quality', q)}
               >
-                {q === 'low' ? 'Low' : 'High'}
+                {q.charAt(0).toUpperCase() + q.slice(1)}
               </button>
             ))}
           </div>

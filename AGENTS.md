@@ -48,6 +48,22 @@ There is no test suite yet (`vitest` is not installed). If you add tests, add
    intro/tutorial) and `GameHUD.jsx` (vitals, quest tracker, boss bar).
    Props in, callbacks out — never import the engine from here.
 
+### Cross-cutting packages (added by the swarm pass)
+- `src/game/ai/` — perception, squad/attack-token tactics, archetypes,
+  telegraphs, boss toolkit. Used by `entities/Husk*.js` and `Boss*.js`.
+- `src/game/combat/` — `moves.js` (all combat tuning tables), `feel.js`
+  (impact/FOV event bus → camera), `criticals.js` (riposte/backstab openings).
+- `src/game/audio/` — synthesized SFX bank, 4-bus mixer, adaptive music,
+  spatial emitters. Public surface is `engine.audio.*` (facade in
+  `core/AudioManager.js`).
+- `src/game/graphics/` — `graphicsConfig.js` (low/medium/high tier profiles,
+  read via `getGraphicsProfile()`), `envSky.js` (procedural environment map).
+
+Shared tuning still lives in `config.js`; area-specific tuning lives in the
+area's own package (`combat/moves.js`, `audio/tuning.js`,
+`graphics/graphicsConfig.js`, `ai/archetypes.js`). Cross-agent hand-offs are
+tracked in `docs/INTEGRATION.md` — check it before wiring anything new.
+
 4. **Controller — `src/AshenRealm.jsx`**
    Owns the screen state machine and the bridge to `AshenEngine`. Adds/removes
    listeners, loads the game fonts, persists settings.

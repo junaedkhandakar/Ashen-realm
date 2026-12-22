@@ -24,11 +24,16 @@ API — there are no audio files.
 | `W A S D` / arrows | Move |
 | Mouse | Camera (click the canvas to capture the pointer) |
 | Left click | Light attack (3-hit combo chain) |
-| Right click (hold) | Guard; tap on impact to Parry |
-| `Shift` / `C` | Dodge roll (i-frames) |
-| `Q` / middle click | Heavy leaping slam |
+| Left click behind a foe | **Backstab** critical |
+| Left click after a parry | **Riposte** critical |
+| Right click (hold) | Guard — frontal arc; tap on impact to **Parry** |
+| `Shift` tap / `C` | Dodge roll (i-frames); no direction held = backstep |
+| `Shift` hold | Sprint (stamina drain; emptying the bar exhausts you) |
+| `Q` / middle click (tap) | Heavy leaping slam |
+| `Q` / middle click (hold) | **Charge heavy** — waits at the top, up to +75% damage (dodge to feint) |
 | `Space` | Jump / airborne plunge attack |
 | `Tab` | Lock-on |
+| `R` | Realign camera behind you |
 | `E` | Interact (bonfire, lore) |
 | `Y` | Kindle a nearby checkpoint |
 | `Esc` | Pause |

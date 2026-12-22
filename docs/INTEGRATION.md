@@ -45,8 +45,31 @@ listens to `document` clicks itself.
 Expose `world.audioEmitters = [{id, x, y, z, kind}]` so AudioManager can drop its
 duplicated default brazier coordinates (`_registerDefaultEmitters`).
 
-## From `ashen-combat` — owner: ME
-*(fill in when the agent reports its needed hooks)*
+## From `ashen-combat` — owner: ME (final Engine/Player pass, after `ashen-gfx` releases `Engine.js`)
+
+Verified already wired by Engine's existing hooks (grep `audio.` in Engine.js):
+`swing` (spatial `{pos}`), `hit`/`heavyHit`, `bladeClash`, `playerHurt`, `block`,
+`parry`, `jump`, `dodge`, `heal`, plus every boss `onStrike`/`shockwave`. ✅
+
+Still owed:
+1. **Riposte** — play `this.audio.riposte({ pos })` where a crit lands
+   (Player `_sampleSwing`, `anyCrit && _critKind === 'riposte'`). Engine's
+   `onHitEnemy` does not receive the crit kind today — pass it through the hook
+   or call from the Player side via a new hook.
+2. **Backstab** — same site with `_critKind === 'backstab'` (AudioManager has no
+   distinct backstab sound; use `riposte()` or ask the audio agent for a variant).
+3. **Guard break** — Player.js `takeDamage` guard-break branch (`stamina <= 0`).
+   AudioManager has no `guardBreak()` yet → wave-2 ask; interim mapping:
+   `this.audio.block({ pos })` + a heavier `shockwave` is too much, prefer a new
+   one-shot.
+4. **Charge commit** — verify `onSwing(heavy=true)` fires on heavy release; if it
+   does, the sound already exists.
+5. `Engine.isPlayerInvulnerable()` reads `CONFIG.dodge` (0.26s) and therefore
+   over-reports **backstep** i-frames (0.18s) by ~0.08s — HUD-only, harmless,
+   fix if convenient.
+
+Docs: `GameMenus.jsx` controls list updated with R / Shift tap-vs-hold /
+Q-charge / backstab / riposte rows — DONE ✅
 
 ## From `ashen-ai` — owner: ME
 *(fill in when the agent reports its needed hooks)*

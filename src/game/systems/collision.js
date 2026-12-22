@@ -24,6 +24,37 @@ export function resolveCircleColliders(position, radius, colliders, arenaRadius)
   }
 }
 
+/**
+ * Sub-stepped movement sweep — ADDITIVE helper; resolveCircleColliders
+ * above is untouched and keeps its exact contract.
+ *
+ * The player controller used to translate by a full frame's delta and
+ * resolve once at the end. At sprint/dodge speeds (and with clustered
+ * curved colliders) a single big step can land deep inside a collider
+ * and get shoved out sideways in one pop — the visible "wall hiccup"
+ * when hugging geometry, and a theoretical tunnel on any future fast
+ * move. Stepping the same delta in ≤0.28 m slices and resolving after
+ * each slice makes wall contact a continuous slide instead.
+ *
+ * Only the player uses this (enemies keep the single-shot resolve in
+ * their own update loops), so the cost is one small loop per frame.
+ */
+export function sweepCircle(position, dx, dz, radius, colliders, arenaRadius) {
+  const dist = Math.hypot(dx, dz);
+  if (dist < 1e-6) {
+    resolveCircleColliders(position, radius, colliders, arenaRadius);
+    return;
+  }
+  const steps = Math.min(8, Math.max(1, Math.ceil(dist / 0.28)));
+  const sx = dx / steps;
+  const sz = dz / steps;
+  for (let i = 0; i < steps; i += 1) {
+    position.x += sx;
+    position.z += sz;
+    resolveCircleColliders(position, radius, colliders, arenaRadius);
+  }
+}
+
 /** Push two entities apart so bodies never overlap (static, equal split). */
 export function separateCircles(posA, radiusA, posB, radiusB) {
   const dx = posB.x - posA.x;

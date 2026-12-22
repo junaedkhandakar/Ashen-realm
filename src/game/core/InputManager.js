@@ -2,18 +2,31 @@
    InputManager — keyboard + mouse controls.
    Controls:
      • Space: Jump (Press attack in air for Plunging Attack)
-     • Shift / C: Dodge Roll (with invulnerability frames)
+     • Shift / C: Dodge Roll (with invulnerability frames). A TAP (< 140 ms) dodges; a HOLD sprints. C is always an instant dodge.
      • Left Click: Light Attack Combo (3-hit chain)
      • Right Click (Hold): Shield Block / Guard (85% deflection)
      • Right Click (Tap on impact): Shield Parry (Staggers attacker!)
-     • Q / Middle Click: Heavy Attack / Slam
+     • Q / Middle Click: Heavy Attack / Slam — HOLD past the windup to charge (+75% damage)
      • E: Heal with Estus
      • Tab: Toggle Lock-on
-     • Mouse Wheel: Cycle lock-on target (locked or not)
+     • Mouse Wheel: Cycle lock-on target (locked or not) — R recenters the camera behind you
      • F: Read an in-world pilgrim message
    • Y: Kindle a checkpoint bonfire (sets respawn)
      • W A S D: Move / Strafe
    ============================================================ */
+
+/* Buffered-action time-to-live (ms): how long a pressed action stays queued
+ * before the Player's poll may discard it. Attacks and dodges must feel
+ * instant — a stale attack firing late reads as input lag — while utility
+ * actions (heal / interact / jump) keep a forgiving grace window. */
+const BUFFER_TTL = {
+  light: 380,
+  heavy: 480,
+  dodge: 300,
+  heal: 900,
+  interact: 900,
+  jump: 420,
+};
 
 export class InputManager {
   constructor(canvas) {
@@ -31,9 +44,18 @@ export class InputManager {
     this.checkpointQueued = false;
     this.interactQueued = false;
     this.mountQueued = false;
+    this.realignQueued = false;
 
     // Buffered gameplay actions
     this._buffered = [];
+
+    /* Feel-state timestamps (added for the combat-feel pass): the parry window
+     * is anchored to when guard was PRESSED — not how long it has been held —
+     * so a shield held for seconds can't parry on a random re-press, and Shift
+     * needs a press timestamp to arbitrate tap (dodge) vs hold (sprint). */
+    this._guardSince = -1;
+    this._shiftDownAt = -1;
+    this._shiftDodged = false;
 
     this._onKeyDown = this._handleKeyDown.bind(this);
     this._onKeyUp = this._handleKeyUp.bind(this);
@@ -67,10 +89,27 @@ export class InputManager {
       // Space is the universal Jump key
       this._buffer('jump');
       e.preventDefault();
-    } else if (e.code === 'ShiftLeft' || e.code === 'ShiftRight' || e.code === 'KeyC') {
-      // Shift or C is Dodge Roll
+    } else if (e.code === 'KeyC') {
+      // C is always an instant dodge roll
       this._buffer('dodge');
       e.preventDefault();
+    } else if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      // Shift arbitrates tap vs hold: a quick tap (< 140 ms) dodges, a hold
+      // sprints. When the player has NO movement keys down there is no sprint
+      // to cancel into — a press dodges instantly (stationary dodge stays
+      // responsive), and the keyup tap check is suppressed for that press.
+      if (this._shiftDownAt < 0) {
+        this._shiftDownAt = performance.now();
+        const a = this.getAxes();
+        if (a.x === 0 && a.z === 0 && !this.keys.has('Space')) {
+          this._buffer('dodge');
+          this._shiftDodged = true;
+        }
+      }
+      e.preventDefault();
+    } else if (e.code === 'KeyR') {
+      // R: realign the camera behind the player (consumed by CameraRig)
+      this.realignQueued = true;
     } else if (e.code === 'KeyQ') {
       this._buffer('heavy');
       e.preventDefault();
@@ -91,6 +130,15 @@ export class InputManager {
   }
 
   _handleKeyUp(e) {
+    if ((e.code === 'ShiftLeft' || e.code === 'ShiftRight') && this._shiftDownAt >= 0) {
+      // Tap-vs-hold arbitration: a Shift held < 140 ms was a tap → dodge now.
+      // Skipped if the press already dodged instantly (no movement keys down).
+      // Longer holds were sprints and simply end here.
+      const held = performance.now() - this._shiftDownAt;
+      if (held < 140 && !this._shiftDodged) this._buffer('dodge');
+      this._shiftDownAt = -1;
+      this._shiftDodged = false;
+    }
     this.keys.delete(e.code);
   }
 
@@ -124,8 +172,9 @@ export class InputManager {
       // Left Click: Light Attack
       this._buffer('light');
     } else if (e.button === 2) {
-      // Right Click: Block / Guard (tap = parry)
-      this._buffer('guard_start');
+      // Right Click: Block / Guard (tap = parry). Guard state itself is polled
+      // via isGuarding(); the press timestamp recorded there anchors the parry
+      // window, so no guard_start/guard_end actions are buffered anymore.
     } else if (e.button === 1) {
       // Middle Click: Heavy Attack or Lock-on
       this._buffer('heavy');
@@ -138,9 +187,8 @@ export class InputManager {
     if (this.mouseButtons.size === 0) {
       this.isDragging = false;
     }
-    if (e.button === 2) {
-      this._buffer('guard_end');
-    }
+    // Guard release needs no buffered action: isGuarding() flips false and the
+    // Player drops the shield on its next poll (previously buffered guard_end).
   }
 
   _handleLockChange() {
@@ -166,16 +214,36 @@ export class InputManager {
   }
 
   _buffer(type) {
-    this._buffered.push({ type, t: performance.now() });
+    // Dedupe: a mirror action arriving inside 80 ms of the same queued action
+    // is the same intent (e.g. Space buffered both by keydown and a double
+    // tap) — swallowing it keeps the queue honest so one press = one action.
+    const now = performance.now();
+    const last = this._buffered[this._buffered.length - 1];
+    if (last && last.type === type && now - last.t < 80) return;
+    this._buffered.push({ type, t: now });
     if (this._buffered.length > 5) this._buffered.shift();
   }
 
   consumeBuffered() {
     const now = performance.now();
-    while (this._buffered.length && now - this._buffered[0].t > 550) {
+    // Per-type TTL: attacks/dodges fade fast (a 550 ms-old swing intent is a
+    // lie the player never asked to tell), while interact/heal/jump keep a
+    // longer grace window.
+    while (this._buffered.length && now - this._buffered[0].t > (BUFFER_TTL[this._buffered[0].type] ?? 550)) {
       this._buffered.shift();
     }
     return this._buffered.length ? this._buffered.shift().type : null;
+  }
+
+  /** Look at the oldest live buffered action WITHOUT consuming it — lets the
+   *  Player decide "my swing is still cooling down; hold this attack" instead
+   *  of the buffer silently expiring under it. */
+  peekBuffered() {
+    const now = performance.now();
+    while (this._buffered.length && now - this._buffered[0].t > (BUFFER_TTL[this._buffered[0].type] ?? 550)) {
+      this._buffered.shift();
+    }
+    return this._buffered.length ? this._buffered[0].type : null;
   }
 
   consumeLockOn() {
@@ -210,7 +278,26 @@ export class InputManager {
   }
 
   isGuarding() {
-    return this.mouseButtons.has(2) || this.keys.has('KeyG');
+    const down = this.mouseButtons.has(2) || this.keys.has('KeyG');
+    // Edge-detect the press: record WHEN guard went down so the Player can
+    // anchor its parry window to the press (not to shield uptime).
+    if (down && this._guardSince < 0) this._guardSince = performance.now();
+    if (!down && this._guardSince >= 0) this._guardSince = -1;
+    return down;
+  }
+
+  /** World time (performance.now()) guard was last pressed, else -1. The
+   *  Player measures parryWindow from this — a long-held shield cannot parry
+   *  "again" without a fresh press. */
+  guardSince() {
+    return this._guardSince;
+  }
+
+  /** Camera-realign request (R key): consume-once, like lock-on. */
+  consumeRealign() {
+    const q = this.realignQueued;
+    this.realignQueued = false;
+    return q;
   }
 
   isDown(code) {
@@ -241,6 +328,12 @@ export class InputManager {
     this.lastClientY = null;
     this.isDragging = false;
     this.cycleQueued = 0;
+    this.realignQueued = false;
+    // Mode changes invalidate hold-state arbitration (a Shift held across a
+    // pause must not fire a dodge on resume) and re-anchor guard presses.
+    this._shiftDownAt = -1;
+    this._shiftDodged = false;
+    this._guardSince = -1;
   }
 
   requestPointerLock() {

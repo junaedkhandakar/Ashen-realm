@@ -2,13 +2,18 @@
    Player — The Last Developer.
    Complete Soulslike combat mechanics:
      • 3-Hit Melee Combo Chain (Slash 1 -> Slash 2 -> Thrust)
-     • Shield Guard / Block (Hold Right Click): 85% damage absorption
-     • Shield Parry (Tap block on impact): 100% deflection & attacker stagger
-     • Jump & Plunge Attack (F key)
-     • Dodge Roll with i-frames (Space)
+     • Shield Guard / Block (Hold Right Click): strict frontal arc,
+       stamina-priced chips, guard break when poise is overrun
+     • Shield Parry (press guard inside the window): 100% deflection
+       & attacker stagger — keyed off the PRESS time, not shield uptime
+     • Riposte / Backstab criticals on a real positional opening
+     • Jump & Plunge Attack (Space while airborne)
+     • Dodge Roll with i-frames (Shift/C); no direction = backstep
+     • Heavy attack: hold Q past the windup to CHARGE (+75% damage)
+     • Sprint-attack, velocity-based locomotion (no ice-skating)
      • Estus Heal (E key)
-     • Sprint with stamina management (Shift)
      • Dynamic character lantern self-illumination
+   Feel tuning tables live in game/combat/{moves,criticals,feel}.js.
    ============================================================ */
 
 import {
@@ -21,9 +26,23 @@ import { CONFIG, PlayerState, threatMults } from '../config.js';
 import { Progress } from '../systems/Progress.js';
 import { createKnightModel } from './KnightModel.js';
 import { loadGlbActor } from './GlbActor.js';
-import { resolveCircleColliders } from '../systems/collision.js';
+import { sweepCircle } from '../systems/collision.js';
 import { terrainHeight } from '../systems/terrain.js';
 import { getEmissiveHex, hexToColor3, setEmissive, unlitMat } from '../core/babylonKit.js';
+import { Feel } from '../combat/feel.js';
+import {
+  MOVE,
+  GUARD,
+  DODGE,
+  LIGHT_COMBO,
+  HEAVY,
+  RUNNING,
+  PLUNGE,
+  CRIT,
+  STAGGER,
+  staggerClass,
+} from '../combat/moves.js';
+import { findCriticalOpening, validateCritical } from '../combat/criticals.js';
 
 function lerpAngle(a, b, t) {
   let d = (b - a) % (Math.PI * 2);
@@ -150,6 +169,22 @@ export class Player {
     this._idleT = 0;
     this._deathT = 0;
 
+    // Combat-feel scratch state (see game/combat/ for the tuning tables)
+    this._velocity = { x: 0, z: 0 };  // world locomotion velocity (accel curves)
+    this._prevX = this.position.x;    // frame-start snapshot: collisions sweep
+    this._prevZ = this.position.z;    // the real delta instead of teleporting
+    this._hitTargets = new Set();     // entities already damaged by THIS swing
+    this._critKind = null;            // 'riposte' | 'backstab' pending contact
+    this._critTarget = null;          // the opening sampled at swing start
+    this._critBase = 0;               // pre-crit damage the swing would deal
+    this._chargeT = 0;                // seconds the heavy windup was held
+    this._dodgeKind = 'roll';         // 'roll' | 'backstep' for the live dodge
+    this._dodgeDef = DODGE.roll;      // timing/i-frame table for that dodge
+    this._hitClass = 'light';         // stagger class of the hit being taken
+    this._exhaustT = 0;               // extra regen pause after stamina bottoms
+    this._comboT = 0;                 // silence since the last combo link
+    this._guardPressT = -1;           // performance.now() guard went down
+
     this._mats = [];
     this.model.traverse((obj) => {
       if (obj.material) {
@@ -253,6 +288,25 @@ export class Player {
     this._walkPhase = 0;
     this._sprinting = false;
     this._deathT = 0;
+    // Feel-pass state: drop in-flight swing/dodge/stagger bookkeeping and any
+    // trauma banked while dying so the respawn camera starts clean.
+    this._velocity.x = 0;
+    this._velocity.z = 0;
+    this._prevX = this.position.x;
+    this._prevZ = this.position.z;
+    this._hitTargets.clear();
+    this._critKind = null;
+    this._critTarget = null;
+    this._critBase = 0;
+    this._chargeT = 0;
+    this._dodgeKind = 'roll';
+    this._dodgeDef = DODGE.roll;
+    this._hitClass = 'light';
+    this._exhaustT = 0;
+    this._comboT = 0;
+    this._guardPressT = -1;
+    this.guardDuration = 0;
+    Feel.reset();
     this.model.rotation.set(0, this.facing - Math.PI, 0); // match _syncModel (net visual = facing)
     this._clearFlash();
     this._syncModel();
@@ -276,68 +330,118 @@ export class Player {
 
   /* ===================== COMBAT ACTIONS ===================== */
 
-  _tryAttack(kind = 'light', lockTarget = null) {
-    const cfg = CONFIG.player;
+  /**
+   * Start a swing. `kind` picks the family; grounded light swings first
+   * probe for a critical opening (riposte / backstab), which REPLACES the
+   * combo def when one is found. The opening is sampled NOW (that picks
+   * the move's damage/timing/pose) and re-validated at blade contact in
+   * _sampleSwing, so a foe that recovers in time only eats the normal hit.
+   */
+  _tryAttack(kind = 'light', lockTarget = null, combat = null) {
     const isHeavy = kind === 'heavy';
     const isPlunge = !this.isGrounded;
+    // Sprint attack: light while sprinting commits the running strike
+    // instead of the combo's first hit (the sprint ends with it).
+    const isRunning = kind === 'light' && this.isGrounded && this._sprinting;
 
-    let staminaCost = isHeavy ? cfg.heavyAttack.stamina : cfg.lightAttack.stamina;
-    if (this.stamina < staminaCost) return false;
-
-    this.stamina -= staminaCost;
-    this._timeSinceSpend = 0;
-
+    // ---- Build the swing def (no state mutated yet — stamina can still veto) ----
     let def;
+    let kindLabel;
+    let stepDamage = 0;
+    let isComboLink = false;
+
     if (isPlunge) {
-      def = {
-        damage: 48,
-        startup: 0.12,
-        active: 0.25,
-        recovery: 0.45,
-        range: 3.2,
-        arc: Math.PI,
-        knockback: 7.0,
-      };
-      this.attackKind = 'plunge';
+      def = { ...PLUNGE };
+      kindLabel = 'plunge';
     } else if (isHeavy) {
-      def = { ...cfg.heavyAttack };
-      this.attackKind = 'heavy';
+      def = { ...HEAVY };
+      def.baseStartup = def.startup; // charge holds AT this windup (see _updateAttack)
+      kindLabel = 'heavy';
+    } else if (isRunning) {
+      def = { ...RUNNING };
+      kindLabel = 'running';
     } else {
-      // 3-Hit Light Attack Combo Chain
-      const step = this.comboStep % 3;
-      if (step === 0) {
-        def = { damage: 18, startup: 0.14, active: 0.12, recovery: 0.3, range: 2.6, arc: 1.25, knockback: 3.0 };
-      } else if (step === 1) {
-        def = { damage: 24, startup: 0.12, active: 0.12, recovery: 0.32, range: 2.7, arc: 1.3, knockback: 3.5 };
-      } else {
-        def = { damage: 34, startup: 0.2, active: 0.14, recovery: 0.45, range: 3.2, arc: 0.6, knockback: 5.5 };
+      // 3-hit chain — a long silence (MOVE.comboWindow) breaks it to step 0
+      if (this.comboStep > 0 && this._comboT > MOVE.comboWindow) this.comboStep = 0;
+      const step = this.comboStep % LIGHT_COMBO.length;
+      def = { ...LIGHT_COMBO[step] };
+      stepDamage = def.damage;
+      kindLabel = `combo_${step}`;
+      isComboLink = true;
+    }
+
+    // ---- Critical probe: a grounded light swing can become a riposte/backstab ----
+    this._critKind = null;
+    this._critTarget = null;
+    if (kind === 'light' && this.isGrounded && !isRunning && combat) {
+      const opening = findCriticalOpening(this, combat);
+      if (opening) {
+        const table = CRIT[opening.kind];
+        def = {
+          ...table,
+          // Crit damage scales off the chain hit it replaces, so the reward
+          // grows with combo position; maxTargets stays 1 (never a sweep).
+          damage: Math.round((stepDamage || table.damage) * table.mult),
+          baseStartup: table.startup,
+        };
+        kindLabel = `crit_${opening.kind}`;
+        this._critKind = opening.kind;
+        this._critTarget = opening.target;
       }
-      this.attackKind = `combo_${step}`;
-      this.comboStep = (this.comboStep + 1) % 3;
+    }
+
+    if (this.stamina < def.stamina) {
+      this._critKind = null;
+      this._critTarget = null;
+      return false; // nothing spent, combo position untouched
+    }
+
+    this.stamina -= def.stamina;
+    this._timeSinceSpend = 0;
+    if (this.stamina <= 0) this._exhaustT = MOVE.exhaustDelay; // souls exhaustion
+    if (isComboLink) {
+      this.comboStep = (this.comboStep + 1) % LIGHT_COMBO.length;
+      this._comboT = 0;
     }
 
     if (this.hasFlameBlade) {
       def.damage = Math.round(def.damage * 1.5);
     }
+    // Damage this swing deals WITHOUT the critical multiplier — the fallback
+    // if the opening vanishes before blade contact (see _sampleSwing).
+    this._critBase = this._critKind
+      ? Math.round(stepDamage * (this.hasFlameBlade ? 1.5 : 1))
+      : 0;
 
     this.attackDef = def;
-    this.attackDidHit = false;
-    // Swing where you're LOOKING: with no lock-on, an idle attack snaps to
-    // camera-forward instead of the last walk direction. (Locked attacks are
-    // re-aimed at the target every frame in update()'s ATTACKING case.)
-    if (!lockTarget || lockTarget.dead) {
+    this.attackKind = kindLabel;
+    this.attackDidHit = false;      // active-window VFX sentinel
+    this._hitTargets.clear();       // per-swing damage ledger (maxTargets cap)
+    this._chargeT = 0;
+
+    if (this._critTarget) {
+      // Criticals always face the victim — the opening is the whole point.
+      const cdx = this._critTarget.position.x - this.position.x;
+      const cdz = this._critTarget.position.z - this.position.z;
+      this.facing = Math.atan2(cdx, cdz);
+    } else if (!lockTarget || lockTarget.dead) {
+      // Swing where you're LOOKING: with no lock-on, an idle attack snaps to
+      // camera-forward instead of the last walk direction. (Locked attacks are
+      // re-aimed at the target every frame in update()'s ATTACKING case.)
       this.facing = Math.atan2(-Math.sin(this._camYaw ?? 0), -Math.cos(this._camYaw ?? 0));
     }
+
     this._setState(PlayerState.ATTACKING);
-    this.hooks.onSwing?.(isHeavy || isPlunge);
+    const heavySwing = isHeavy || isPlunge || kindLabel.startsWith('crit');
+    this.hooks.onSwing?.(heavySwing);
     return true;
   }
 
   _tryJump() {
-    if (!this.isGrounded || this.stamina < 14) return false;
+    if (!this.isGrounded || this.stamina < MOVE.jumpStamina) return false;
     if (this.state === PlayerState.ATTACKING || this.state === PlayerState.DODGING) return false;
 
-    this.stamina -= 14;
+    this.stamina -= MOVE.jumpStamina;
     this._timeSinceSpend = 0;
     this.velocityY = 8.2;
     this.isGrounded = false;
@@ -346,25 +450,41 @@ export class Player {
     return true;
   }
 
+  /**
+   * Dodge. A directional press ROLLS (camera-relative, burst entry,
+   * full i-frames); pressing dodge with NO direction does a quick
+   * BACKSTEP — cheaper, shorter, fewer i-frames, and it never changes
+   * your facing (locked variants stay square to the target either way).
+   */
   _tryDodge(axes, lockTarget = null) {
-    const cfg = CONFIG.player;
-    if (this.stamina < cfg.dodge.stamina) return false;
-    this.stamina -= cfg.dodge.stamina;
+    const hasDir = axes.x !== 0 || axes.z !== 0;
+    const def = hasDir ? DODGE.roll : DODGE.backstep;
+    if (this.stamina < def.stamina) return false;
+    this.stamina -= def.stamina;
     this._timeSinceSpend = 0;
+    if (this.stamina <= 0) this._exhaustT = MOVE.exhaustDelay;
 
-    if (axes.x !== 0 || axes.z !== 0) {
+    if (hasDir) {
       const len = Math.hypot(axes.x, axes.z);
       this.dodgeDir = { x: axes.x / len, z: axes.z / len };
+      // Locked rolls keep you square to the target (no moonwalking away
+      // from the fight); free rolls face their travel direction as before.
+      if (!(lockTarget && !lockTarget.dead)) {
+        this.facing = Math.atan2(this.dodgeDir.x, this.dodgeDir.z);
+      }
     } else if (lockTarget && !lockTarget.dead) {
+      // Backstep: away from the target, but facing stays on them.
       const edx = this.position.x - lockTarget.position.x;
       const edz = this.position.z - lockTarget.position.z;
       const elen = Math.hypot(edx, edz) || 1;
       this.dodgeDir = { x: edx / elen, z: edz / elen };
     } else {
+      // Straight back along the current facing — facing untouched.
       this.dodgeDir = { x: -Math.sin(this.facing), z: -Math.cos(this.facing) };
     }
 
-    this.facing = Math.atan2(this.dodgeDir.x, this.dodgeDir.z);
+    this._dodgeKind = hasDir ? 'roll' : 'backstep';
+    this._dodgeDef = def;
     this._setState(PlayerState.DODGING);
     this.hooks.onDodge?.();
     this.hooks.onRollDust?.(this.position);
@@ -380,18 +500,19 @@ export class Player {
   }
 
   /**
-   * Damage entry point with SHIELD GUARD & PARRYING
+   * Damage entry point with SHIELD GUARD & PARRYING.
+   * Returns false (evaded), 'parry' (attacker staggered) or true.
    */
   takeDamage(amount, dirX, dirZ, knockback = 0) {
-    const cfg = CONFIG.player;
     // Level-scaled threat (CONFIG.ai.threat): per-level enemy damage keeps
     // hits meaningful against the player's +24 HP/level growth. Scaled before
     // the guard so blocked chip damage and stamina cost scale too.
     amount *= threatMults(Progress.level).dmg;
     if (this.state === PlayerState.DEAD) return false;
     if (this.hitInvulnT > 0) return false;
-    if (this.state === PlayerState.DODGING && this.stateT < cfg.dodge.iframes) {
-      return false; // dodge i-frames
+    // Dodge i-frames — roll (0.26 s) or the shorter backstep (0.18 s) window.
+    if (this.state === PlayerState.DODGING && this.stateT < this._dodgeDef.iframes) {
+      return false;
     }
 
     // ---- SHIELD BLOCKING & PARRY CHECK ----
@@ -402,44 +523,72 @@ export class Player {
       // dirX, dirZ is from attacker to player. So vector to attacker is (-dirX, -dirZ).
       const dotToAttacker = fx * (-dirX) + fz * (-dirZ);
 
-      // Facing attacker within front 160 degrees
-      if (dotToAttacker > 0.15) {
-        // 1. PERFECT PARRY WINDOW (within 0.22s of raising guard)
-        const parryThreshold = this.hasMasterGuard ? 0.32 : 0.22;
-        if (this.guardDuration < parryThreshold) {
+      // Strict frontal arc (GUARD.arc radians half-angle ≈ 132° total).
+      // Past it the hit FLANKS the shield — guards face their threat now.
+      if (dotToAttacker > Math.cos(GUARD.arc)) {
+        // 1. PERFECT PARRY WINDOW — measured from the guard PRESS (pressed
+        //    in InputManager, mirrored into _guardPressT each frame), so a
+        //    shield held for seconds can't parry again without a fresh press.
+        const pressAge = this._guardPressT >= 0
+          ? (performance.now() - this._guardPressT) / 1000
+          : 1e3;
+        const parryThreshold = this.hasMasterGuard
+          ? GUARD.parryWindowMaster
+          : GUARD.parryWindow;
+        if (pressAge < parryThreshold) {
           this.hitInvulnT = 0.5;
-          this.stamina = Math.min(this.maxStamina, this.stamina + 15);
+          this.stamina = Math.min(this.maxStamina, this.stamina + GUARD.parryRefund);
           this.hooks.onParry?.(this.position);
+          // Directional punch layered over Engine's onHurt/parry shake.
+          Feel.impact({ trauma: 0.2, dirX, dirZ });
           return 'parry'; // Staggers the attacker!
         }
 
-        // 2. REGULAR SHIELD BLOCK
-        const absorption = this.hasMasterGuard ? 0.92 : 0.85;
-        const chipDamage = Math.max(1, Math.round(amount * (1 - absorption)));
-        const staminaCost = amount * 0.65;
+        // 2. REGULAR SHIELD BLOCK — stamina-priced poise; big blows eat the
+        //    shield harder so a boss can break your guard where a grunt can't.
+        const heavyBlow = amount >= GUARD.heavyThreshold;
+        const absorption = this.hasMasterGuard ? GUARD.absorbMaster : GUARD.absorb;
+        const chipDamage = Math.max(GUARD.chipMin, Math.round(amount * (1 - absorption)));
+        const staminaCost = amount * (heavyBlow ? GUARD.poiseMultHeavy : GUARD.poiseMult);
 
         this.health = Math.max(0, this.health - chipDamage);
         this.stamina = Math.max(0, this.stamina - staminaCost);
         this.flashT = 0.08;
         this.knockbackDir = { x: dirX, z: dirZ };
-        this.knockbackPower = knockback * 0.35;
+        this.knockbackPower = knockback * GUARD.blockKnockback;
         this.hooks.onBlock?.(this.position);
+        Feel.impact({ trauma: heavyBlow ? 0.22 : 0.1, dirX, dirZ });
 
         if (this.stamina <= 0) {
+          // Guard break: shield poise overrun — long stagger, a beat of
+          // grace so the follow-up combo can't delete you inside it.
           this._setState(PlayerState.GUARD_BREAK);
+          this.hitInvulnT = GUARD.breakGrace;
+          Feel.impact({ trauma: 0.4, dirX, dirZ });
         }
         return true;
       }
     }
 
-    // Full unblocked damage
+    // Full unblocked damage. Stagger class rides the attacker's knockback
+    // weight (see staggerClass): boss slams floor you, grunt shoves flinch.
+    const cls = staggerClass(amount, knockback);
+    const s = STAGGER[cls];
     this.health = Math.max(0, this.health - amount);
-    this.hitInvulnT = cfg.hitInvuln;
+    this.hitInvulnT = s.invuln;
     this.knockbackDir = { x: dirX, z: dirZ };
-    this.knockbackPower = knockback;
+    this.knockbackPower = knockback * s.knockScale;
+    this._hitClass = cls;
     this.flashT = 0.14;
     this._setState(PlayerState.HIT);
     this.hooks.onHurt?.();
+    // Directional trauma: the lens flinches along the blow's push, heavier
+    // for the classes that actually read as impacts.
+    Feel.impact({
+      trauma: cls === 'knockdown' ? 0.45 : cls === 'heavy' ? 0.3 : 0.18,
+      dirX,
+      dirZ,
+    });
 
     if (this.health <= 0) {
       this._setState(PlayerState.DEAD);
@@ -457,19 +606,35 @@ export class Player {
     this._idleT += dt;
     this.stateT += dt;
     this._timeSinceSpend += dt;
+    this._comboT += dt;                        // combo-chain silence timer
+    this._exhaustT = Math.max(0, this._exhaustT - dt); // souls exhaustion fade
     this.hitInvulnT = Math.max(0, this.hitInvulnT - dt);
     this.flashT = Math.max(0, this.flashT - dt);
     this._updateFlash();
 
-    // Guard state tracking
+    // Frame-start snapshot: resolveCollisions sweeps THIS frame's real
+    // translation through the collider set (no wall teleports).
+    this._prevX = this.position.x;
+    this._prevZ = this.position.z;
+
+    // Guard state tracking — the shield is a STANCE, not a panic button: it
+    // only comes up grounded in idle/mid-strafe (never mid-swing, mid-roll,
+    // mid-heal or on the horse). The parry window anchors to the PRESS
+    // timestamp InputManager recorded when guard went down, so a shield
+    // held through an enemy's recovery never re-opens a free window.
     const wantsGuard = input.isGuarding();
-    if (wantsGuard) {
+    const canGuard = this.isGrounded
+      && !this.mounted
+      && (this.state === PlayerState.IDLE || this.state === PlayerState.MOVING);
+    if (wantsGuard && canGuard) {
       if (!this.isGuarding) this.guardDuration = 0;
       this.guardDuration += dt;
       this.isGuarding = true;
+      this._guardPressT = input.guardSince();
     } else {
       this.isGuarding = false;
       this.guardDuration = 0;
+      this._guardPressT = -1;
     }
 
     // Jump physics & Gravity
@@ -523,7 +688,10 @@ export class Player {
         break;
 
       case PlayerState.GUARD_BREAK:
-        if (this.stateT >= 0.6) {
+        // Longer than the old hard-coded 0.6 — a broken guard is a real
+        // punish window now (GUARD.breakRecover), with breakGrace i-frames
+        // granted at the break so a single follow-up can't delete you.
+        if (this.stateT >= GUARD.breakRecover) {
           this._setState(PlayerState.IDLE);
         }
         break;
@@ -545,7 +713,17 @@ export class Player {
     }
 
     this._updateStamina(dt, input, hasInput);
-    this.resolveCollisions();
+
+    // Publish per-frame feel flags — CameraRig reads these live for sprint
+    // FOV stretch, over-shoulder guard framing and the R-key realign yaw
+    // (zero Engine wiring; see combat/feel.js).
+    Feel.flags.sprint = this._sprinting;
+    Feel.flags.speed = Math.hypot(this._velocity.x, this._velocity.z);
+    Feel.flags.guarding = this.isGuarding;
+    Feel.flags.grounded = this.isGrounded;
+    Feel.flags.facing = this.facing;
+
+    this.resolveCollisions(dt);
     this._syncModel();
     if (this.state !== PlayerState.DEAD) this._animate(dt, hasInput);
     this._animateGlb(dt);
@@ -565,18 +743,25 @@ export class Player {
         // while the damage table said cut-cut-thrust — the "my attack
         // animation runs backwards" report.
         this.glb.play(
-          this.attackKind === 'heavy' || this.attackKind === 'plunge' ? 'heavy'
-            : this.attackKind === 'combo_2' ? 'attack2'
+          this.attackKind === 'heavy' || this.attackKind === 'plunge' || this.attackKind === 'crit_backstab' ? 'heavy'
+            : this.attackKind === 'combo_2' || this.attackKind === 'crit_riposte' ? 'attack2'
               : this.attackKind === 'combo_1' ? 'attackAlt' : 'attack',
           { once: true, fade: 0.05 }
         );
         break;
       case PlayerState.DODGING:
         // Mounted dodge = the steed's evasive hop; the rider stays planted
-        // (no forward roll off the saddle). Dismounted keeps the full roll.
-        if (this.mounted) this.glb.play('sit', { fade: 0.08 });
-        else this.glb.play('dodge', { once: true, fade: 0.05 });
-        this.model.rotation.x = 0;
+        // (no forward roll off the saddle). Dismounted keeps the full roll
+        // — or the backstep's lean, which never tumbles the body.
+        if (this.mounted) {
+          this.glb.play('sit', { fade: 0.08 });
+          this.model.rotation.x = 0;
+        } else {
+          this.glb.play('dodge', { once: true, fade: 0.05 });
+          this.model.rotation.x = this._dodgeKind === 'backstep'
+            ? -0.35 * Math.sin(Math.PI * Math.min(this.stateT / this._dodgeDef.duration, 1))
+            : 0;
+        }
         break;
       case PlayerState.JUMPING:
       case PlayerState.GUARD_BREAK:
@@ -589,7 +774,20 @@ export class Player {
         break;
       case PlayerState.HIT:
         this.glb.play('hit', { once: true, fade: 0.04 });
-        this.model.rotation.x = 0;
+        // Knockdown pitches the ROOT onto the floor and back up (the hit
+        // clip keeps playing on the rig underneath); lighter stagger classes
+        // leave the root flat and let the clip sell the flinch.
+        if (this._hitClass === 'knockdown') {
+          const s = STAGGER.knockdown;
+          const fall = Math.min(this.stateT / 0.22, 1);
+          const riseStart = s.recover - 0.3;
+          const rise = this.stateT > riseStart
+            ? Math.min(1, (this.stateT - riseStart) / 0.3)
+            : 0;
+          this.model.rotation.x = (Math.PI / 2) * easeOut(fall) * (1 - easeInOut(rise));
+        } else {
+          this.model.rotation.x = 0;
+        }
         break;
       case PlayerState.HEALING:
         this.glb.play('heal', { once: true, fade: 0.1 });
@@ -612,34 +810,64 @@ export class Player {
     const cfg = CONFIG.player;
     const len = Math.hypot(mx, mz);
 
-    // Speed modifiers (Guarding = slower, Sprint = faster)
+    // Desired velocity: walk / guard-crawl / sprint gait — or zero when the
+    // stick is neutral, in which case the body DECELERATES toward rest.
     let speed = cfg.walkSpeed;
     if (this.mounted) speed = CONFIG.horse.gallopSpeed;   // horseback travel
-    else if (this.isGuarding) speed *= 0.65;
+    else if (this.isGuarding) speed *= GUARD.speedMult;
     else if (this._sprinting) speed = cfg.sprintSpeed;
 
+    let desX = 0;
+    let desZ = 0;
     if (hasInput && len > 1e-4) {
-      const nx = mx / len;
-      const nz = mz / len;
-      this.position.x += nx * speed * dt;
-      this.position.z += nz * speed * dt;
-
-      if (lockTarget && !lockTarget.dead) {
-        const ldx = lockTarget.position.x - this.position.x;
-        const ldz = lockTarget.position.z - this.position.z;
-        this.facing = lerpAngle(this.facing, Math.atan2(ldx, ldz), Math.min(1, 12 * dt));
-      } else {
-        this.facing = lerpAngle(this.facing, Math.atan2(nx, nz), Math.min(1, 14 * dt));
-      }
-      this._walkPhase += dt * (this._sprinting ? 12 : 8.0);
-    } else if (lockTarget && !lockTarget.dead) {
-      const ldx = lockTarget.position.x - this.position.x;
-      const ldz = lockTarget.position.z - this.position.z;
-      this.facing = lerpAngle(this.facing, Math.atan2(ldx, ldz), Math.min(1, 12 * dt));
+      desX = (mx / len) * speed;
+      desZ = (mz / len) * speed;
     }
 
+    // ---- Velocity-based accel/decel (kills the ice-skating feel) ----
+    // The old controller wrote position straight at full speed, so every
+    // direction change was instantaneous. Approach the desired velocity at a
+    // bounded rate instead: starts, stops and pivots carry weight, a sprint
+    // builds up slower than it sheds, and the air keeps its own authority cap.
+    let rate;
+    if (!hasInput) rate = MOVE.decel;
+    else if (!this.isGrounded) rate = MOVE.airAccel;
+    else if (this.mounted) rate = MOVE.accel * MOVE.mountedAccel;
+    else if (this.isGuarding) rate = MOVE.guardAccel;
+    else if (this._sprinting) rate = MOVE.sprintAccel;
+    else rate = MOVE.accel;
+
+    const dvx = desX - this._velocity.x;
+    const dvz = desZ - this._velocity.z;
+    const dl = Math.hypot(dvx, dvz);
+    if (dl > 1e-6) {
+      const step = Math.min(dl, rate * dt);
+      this._velocity.x += (dvx / dl) * step;
+      this._velocity.z += (dvz / dl) * step;
+    }
+
+    // Integrate — resolveCollisions() sweeps this frame's real delta through
+    // the collider set so wall contact slides instead of popping.
+    this.position.x += this._velocity.x * dt;
+    this.position.z += this._velocity.z * dt;
+
+    const curSpeed = Math.hypot(this._velocity.x, this._velocity.z);
+
+    // Facing: soft-strafe toward the target when locked, otherwise pivot to
+    // the travel heading (idle keeps the current facing, as before).
+    if (lockTarget && !lockTarget.dead) {
+      const ldx = lockTarget.position.x - this.position.x;
+      const ldz = lockTarget.position.z - this.position.z;
+      this.facing = lerpAngle(this.facing, Math.atan2(ldx, ldz), Math.min(1, MOVE.lockTurnRate * dt));
+    } else if (hasInput && curSpeed > 1e-4) {
+      this.facing = lerpAngle(this.facing, Math.atan2(this._velocity.x, this._velocity.z), Math.min(1, MOVE.turnRate * dt));
+    }
+
+    // Walk-cycle phase follows REAL speed, so acceleration reads in the legs.
+    this._walkPhase += dt * (curSpeed / cfg.walkSpeed) * 8.0;
+
     if (this.isGrounded && this.state !== PlayerState.JUMPING) {
-      this.state = hasInput ? PlayerState.MOVING : PlayerState.IDLE;
+      this.state = curSpeed > MOVE.minSpeed ? PlayerState.MOVING : PlayerState.IDLE;
     }
   }
 
@@ -654,9 +882,9 @@ export class Player {
     }
 
     if (action === 'light') {
-      this._tryAttack('light', lockTarget);
+      this._tryAttack('light', lockTarget, combat);
     } else if (action === 'heavy') {
-      this._tryAttack('heavy', lockTarget);
+      this._tryAttack('heavy', lockTarget, combat);
     } else if (action === 'jump') {
       this._tryJump();
     } else if (action === 'dodge') {
@@ -677,9 +905,55 @@ export class Player {
       return;
     }
 
+    const baseStartup = def.baseStartup ?? def.startup;
+
+    // ---- Heavy charge: hold Q / MMB past the windup to charge the blow ----
+    // The swing waits at the TOP of the windup (up to HEAVY.charge.maxHold)
+    // and gains up to +75% damage; releasing — or topping out the hold —
+    // commits it (def.charged latches so a second press can't re-open the
+    // hold) and the active window still plays out in full after a long hold.
+    // A dodge buffered while charging feints out of the swing entirely.
+    if (this.attackKind === 'heavy' && !def.charged) {
+      const held = Boolean(input && (input.isDown('KeyQ') || input.mouseButtons?.has(1)));
+      const withinHold = this.stateT < baseStartup + HEAVY.charge.maxHold;
+      const charging = held && this.stateT >= baseStartup && withinHold;
+      if (charging) {
+        this._chargeT = this.stateT - baseStartup;
+        def.startup = this.stateT + 1e-4; // hold AT the top of the windup
+        if (input && input.peekBuffered() === 'dodge') {
+          // Feint: consume the buffered dodge so it can't fire AGAIN on the
+          // next idle frame, then bail out of the uncommitted swing.
+          input.consumeBuffered();
+          this.attackDef = null;
+          this._chargeT = 0;
+          this._setState(PlayerState.IDLE);
+          this._tryDodge({ x: mx, z: mz }, lockTarget);
+          return;
+        }
+      } else if (this.stateT >= baseStartup) {
+        // Windup resolved — released, never held, or the hold cap hit.
+        // Latch first so a second press mid-swing can't re-open the hold
+        // (and double-apply the damage scale), then freeze the extended
+        // windup at the accrued charge and scale the blow by hold time.
+        def.charged = true;
+        if (def.startup > baseStartup) {
+          this._chargeT = Math.min(HEAVY.charge.maxHold, this.stateT - baseStartup);
+          def.startup = baseStartup + this._chargeT;
+          if (this._chargeT > 0) {
+            def.damage = Math.round(
+              def.damage * (1 + HEAVY.charge.damageScale * (this._chargeT / HEAVY.charge.maxHold))
+            );
+            Feel.impact({ fov: 0.05 }); // lens punch as the committed blow lands
+            this._chargeT = 0;
+          }
+        }
+      }
+    }
+
     // Step into the swing: most of the lunge lands during startup so attacks
-    // close distance like a souls-like instead of swinging on the spot.
-    const startup = Math.max(def.startup, 1e-3);
+    // close distance like a souls-like instead of swinging on the spot. The
+    // lunge phases out at the BASE windup so a held charge can't creep.
+    const startup = Math.max(baseStartup, 1e-3);
     if (this.stateT < startup) {
       const taper = 1 - 0.65 * (this.stateT / startup); // fast entry, eased out
       const lungeSpeed = def.lunge ?? 5.0;
@@ -687,63 +961,147 @@ export class Player {
       this.position.z += Math.cos(this.facing) * lungeSpeed * taper * dt;
     }
 
-    // Trigger slash arc VFX & hit sample at active window
+    // Slash-arc VFX opens the active window once...
     if (!this.attackDidHit && this.stateT >= def.startup) {
       this.attackDidHit = true;
       this.hooks.onSlashVfx?.(
         this.position,
         this.facing,
-        this.attackKind.startsWith('combo') ? 'player_light' : 'player_heavy'
+        this.attackKind.startsWith('combo') || this.attackKind === 'running'
+          ? 'player_light'
+          : 'player_heavy'
       );
+    }
 
-      const hits = combat ? combat.sampleMelee(this, def) : [];
-      if (hits.length > 0) {
-        for (const h of hits) {
-          h.target.takeDamage(def.damage + this.attackBonus, h.dirX, h.dirZ, def.knockback);
-        }
-        this.hooks.onHitEnemy?.(this.attackKind === 'heavy' || this.attackKind === 'plunge', hits.length);
-      }
+    // ...and the hit SAMPLE runs every frame of the active window: a target
+    // that steps INTO the blade mid-swing still gets cut, while _hitTargets
+    // holds the maxTargets cap across frames (light = single closest hit).
+    if (this.attackDidHit && this.stateT < def.startup + def.active) {
+      this._sampleSwing(combat, def);
     }
 
     const total = def.startup + def.active + def.recovery;
 
     // Recovery window: accept buffered inputs so combat flows — roll out of a
-    // whiffed swing, chain the next combo hit, or estus. Without this every
-    // attack locks you in place for its full recovery (the "clunky" feel).
-    if (this.stateT >= def.startup + def.active && input) {
-      const queued = input.consumeBuffered();
+    // whiffed swing, chain the next combo hit, or estus. The committed TAIL
+    // (def.lockout) still means something: chain/heal actions wait it out
+    // (peeked, not consumed, so they can't expire in the queue), while a
+    // dodge always cancels immediately — that's the panic button.
+    if (input && this.stateT >= def.startup + def.active) {
+      const committed = this.stateT >= total - def.lockout;
+      const queued = input.peekBuffered(); // PEEK: only consume what we act on
       if (queued === 'dodge') {
+        // Panic button: dodge cancels immediately, lockout or not.
+        input.consumeBuffered();
         this._tryDodge({ x: mx, z: mz }, lockTarget);
         return;
       }
-      if (queued === 'light' && this.attackKind?.startsWith('combo')) {
-        if (this._tryAttack('light', lockTarget)) return;
-      }
-      if (queued === 'heavy' && this._tryAttack('heavy', lockTarget)) return;
-      if (queued === 'heal') {
+      const canChain = this.attackKind?.startsWith('combo') || this.attackKind === 'running';
+      if (committed && queued === 'light' && canChain) {
+        input.consumeBuffered();
+        if (this._tryAttack('light', lockTarget, combat)) return;
+      } else if (committed && queued === 'heavy') {
+        input.consumeBuffered();
+        if (this._tryAttack('heavy', lockTarget, combat)) return;
+      } else if (committed && queued === 'heal') {
+        input.consumeBuffered();
         this._tryHeal();
         return;
       }
+      // Anything else (jump, interact…) STAYS queued: it can't succeed while
+      // this swing owns the state, and the idle branch must still see it.
     }
 
     if (this.stateT >= total) {
       this.attackDef = null;
+      this._critKind = null;
+      this._critTarget = null;
+      this._chargeT = 0;
       this._setState(this.isGrounded ? PlayerState.IDLE : PlayerState.JUMPING);
     }
   }
 
+  /**
+   * Per-frame active-window hit resolution. Replaces the old single sample
+   * at window-open: contacts re-test every frame (a foe stepping into the
+   * arc gets cut), each target can only be damaged once per swing, and the
+   * swing's maxTargets cap holds across all frames — light stays the single
+   * closest target (CombatSystem's invariant), cleaves stay at their table
+   * value. Critical damage only ever applies to the opening's own victim,
+   * and only if validateCritical still passes at blade contact.
+   */
+  _sampleSwing(combat, def) {
+    if (!combat) return;
+    const maxTargets = def.maxTargets ?? (def.damage >= 35 ? 2 : 1);
+    if (this._hitTargets.size >= maxTargets) return;
+
+    const candidates = combat.candidatesInCone(this, def);
+    let landed = 0;
+    let anyCrit = false;
+
+    for (const c of candidates) {
+      if (this._hitTargets.has(c.target)) continue;
+      if (this._hitTargets.size + landed >= maxTargets) break;
+
+      let damage = def.damage;
+      if (this._critKind) {
+        if (c.target === this._critTarget && validateCritical(c.target, this._critKind, this)) {
+          anyCrit = true; // def.damage already carries the crit number
+        } else {
+          // Wrong body, or the opening vanished mid-swing: the normal hit.
+          damage = this._critBase;
+          if (c.target === this._critTarget) {
+            this._critKind = null;
+            this._critTarget = null;
+          }
+        }
+      }
+      damage += this.attackBonus;
+
+      c.target.takeDamage(damage, c.dirX, c.dirZ, def.knockback);
+      this._hitTargets.add(c.target);
+      landed += 1;
+    }
+
+    if (landed > 0) {
+      // Heavy hit-stop rides the EXISTING Engine hook: heavy/plunge/crits
+      // pass heavy=true (0.09 s freeze + heavy impact audio/shake).
+      const heavyHit = anyCrit
+        || this.attackKind === 'heavy'
+        || this.attackKind === 'plunge';
+      this.hooks.onHitEnemy?.(heavyHit, landed);
+      if (anyCrit) Feel.impact({ trauma: 0.2, fov: 0.05 });
+    }
+  }
+
   _updateDodge(dt) {
-    const cfg = CONFIG.player;
-    this.position.x += this.dodgeDir.x * cfg.dodge.speed * dt;
-    this.position.z += this.dodgeDir.z * cfg.dodge.speed * dt;
-    if (this.stateT >= cfg.dodge.duration) {
+    // Burst entry with a decelerating tail (DODGE.*.curve): the roll covers
+    // ~4 m, the backstep pops ~2.3 m and sinks. Speed integrates the curve,
+    // so the end-of-dodge velocity hands off into the locomotion accel
+    // system instead of stopping dead (no more "dodge → frozen mid-step").
+    const def = this._dodgeDef;
+    const p = Math.min(this.stateT / def.duration, 1);
+    const speed = def.speed * def.curve(p);
+    this.position.x += this.dodgeDir.x * speed * dt;
+    this.position.z += this.dodgeDir.z * speed * dt;
+
+    if (this.stateT >= def.duration) {
+      // Velocity handoff: keep ~40% of the exit speed so walking out of a
+      // roll accelerates FROM the roll instead of from zero.
+      const handoff = 0.4;
+      this._velocity.x = this.dodgeDir.x * speed * handoff;
+      this._velocity.z = this.dodgeDir.z * speed * handoff;
       this.model.rotation.x = 0;
       this._setState(PlayerState.IDLE);
     }
   }
 
   _updateHit(dt) {
-    const recover = 0.28;
+    // Stagger class (see STAGGER / staggerClass) picks the recovery length:
+    // light flinches, heavy reels, knockdown floors you — all with their own
+    // post-hit grace so a boss combo can't stun-lock through the invuln.
+    const s = STAGGER[this._hitClass] || STAGGER.light;
+    const recover = s.recover;
     if (this.knockbackPower > 0) {
       const p = Math.max(0, 1 - this.stateT / recover);
       this.position.x += this.knockbackDir.x * this.knockbackPower * p * dt * 8;
@@ -751,6 +1109,7 @@ export class Player {
     }
     if (this.stateT >= recover) {
       this.knockbackPower = 0;
+      this._hitClass = 'light';
       this._setState(PlayerState.IDLE);
     }
   }
@@ -787,26 +1146,55 @@ export class Player {
     if (canSprint) {
       this.stamina = Math.max(0, this.stamina - cfg.sprintStaminaDrain * dt);
       this._timeSinceSpend = 0;
-    } else if (this._timeSinceSpend > cfg.staminaRegenDelay) {
+      if (this.stamina <= 0) this._exhaustT = MOVE.exhaustDelay; // bottomed out
+    } else if (this._timeSinceSpend > cfg.staminaRegenDelay + this._exhaustT) {
+      // Regen resumes after the spend delay PLUS any exhaustion pause —
+      // bottoming the bar hurts twice, like a souls stamina cliff.
       const regenRate = this.isGuarding ? cfg.staminaRegen * 0.45 : cfg.staminaRegen;
       this.stamina = Math.min(this.maxStamina, this.stamina + regenRate * dt);
     }
     this._sprinting = canSprint;
   }
 
-  resolveCollisions() {
-    resolveCircleColliders(
-      this.position,
-      CONFIG.player.radius,
-      this.colliders,
-      CONFIG.arena.radius
-    );
-    // Real relief: while grounded the player stands on the heightfield. This
-    // must NOT run mid-jump — clamping Y every frame snapped the player back
-    // to the floor (terrainHeight is 0 on the flat world) and broke jumping.
-    // The airborne physics owns Y until isGrounded flips back on landing.
+  resolveCollisions(dt = 0) {
+    // Sweep THIS frame's real translation (deltas snapshotted at update start:
+    // locomotion, dodge, lunge and knockback all move position before we get
+    // here) through the collider set in ≤0.28 m slices — wall contact becomes
+    // a continuous slide instead of a single shove-out pop, and fast moves
+    // can't tunnel through clustered geometry.
+    const dx = this.position.x - this._prevX;
+    const dz = this.position.z - this._prevZ;
+    this.position.x = this._prevX;
+    this.position.z = this._prevZ;
+    sweepCircle(this.position, dx, dz, CONFIG.player.radius, this.colliders, CONFIG.arena.radius);
+
+    // Wall damping: whatever translation the sweep had to undo was INTO a
+    // wall — drop the velocity component that pushed us there so the body
+    // slides along the surface instead of grinding against it every frame.
+    const ox = dx - (this.position.x - this._prevX);
+    const oz = dz - (this.position.z - this._prevZ);
+    const ol = Math.hypot(ox, oz);
+    if (ol > 1e-4) {
+      const nx = ox / ol;
+      const nz = oz / ol;
+      const into = this._velocity.x * nx + this._velocity.z * nz;
+      if (into < 0) {
+        this._velocity.x -= nx * into;
+        this._velocity.z -= nz * into;
+      }
+    }
+
+    // Real relief: while grounded the player follows the heightfield at a
+    // bounded climb rate (MOVE.groundClimbRate) — the old hard snap popped
+    // on every uphill step. This must NOT run mid-jump: the airborne physics
+    // owns Y until isGrounded flips back on landing.
     if (this.isGrounded) {
-      this.position.y = terrainHeight(this.position.x, this.position.z);
+      const gy = terrainHeight(this.position.x, this.position.z);
+      if (dt > 0) {
+        this.position.y += (gy - this.position.y) * Math.min(1, MOVE.groundClimbRate * dt);
+      } else {
+        this.position.y = gy;
+      }
     }
   }
 
@@ -838,11 +1226,17 @@ export class Player {
       return;
     }
 
-    // 2. DODGE ROLL
+    // 2. DODGE ROLL / BACKSTEP
     if (this.state === PlayerState.DODGING) {
-      const cfg = CONFIG.player;
-      const p = Math.min(this.stateT / cfg.dodge.duration, 1);
-      this.model.rotation.x = Math.PI * 2 * easeInOut(p); // was -Math.PI * 2
+      const def = this._dodgeDef;
+      const p = Math.min(this.stateT / def.duration, 1);
+      if (this._dodgeKind === 'backstep') {
+        // No tumble — a quick lean-and-hop back, so the two dodges read
+        // apart at a glance (and the backstep never hides your facing).
+        this.model.rotation.x = -0.35 * Math.sin(Math.PI * p);
+      } else {
+        this.model.rotation.x = Math.PI * 2 * easeInOut(p); // was -Math.PI * 2
+      }
       return;
     }
 
@@ -863,19 +1257,38 @@ export class Player {
 
     // 4. GUARD BREAK
     if (this.state === PlayerState.GUARD_BREAK) {
-      const p = Math.min(this.stateT / 0.6, 1);
+      const p = Math.min(this.stateT / GUARD.breakRecover, 1);
       if (P.shieldArm) P.shieldArm.rotation.x = -0.7 * (1 - p);
       if (P.swordArm) P.swordArm.rotation.x = -0.4 * (1 - p);
       this.model.rotation.x = -0.25 * (1 - p);
       return;
     }
 
-    // 5. HIT FLINCH
+    // 5. HIT — flinch weight follows the stagger class (see STAGGER)
     if (this.state === PlayerState.HIT) {
-      const p = Math.max(0, 1 - this.stateT / 0.28);
-      if (P.swordArm) P.swordArm.rotation.x = 0.4 * p;
-      if (P.shieldArm) P.shieldArm.rotation.x = -0.3 * p;
-      this.model.rotation.x = -0.18 * p;
+      const s = STAGGER[this._hitClass] || STAGGER.light;
+      const p = Math.max(0, 1 - this.stateT / s.recover);
+
+      if (this._hitClass === 'knockdown') {
+        // Faceplant: pitch forward onto the ground, then push back up over
+        // the tail of the recovery. (The GLB path repeats this root pitch
+        // in _animateGlb, which runs after and owns the visible body.)
+        const fall = Math.min(this.stateT / 0.22, 1);
+        const riseStart = s.recover - 0.3;
+        const rise = this.stateT > riseStart
+          ? Math.min(1, (this.stateT - riseStart) / 0.3)
+          : 0;
+        this.model.rotation.x = (Math.PI / 2) * easeOut(fall) * (1 - easeInOut(rise));
+        if (P.swordArm) P.swordArm.rotation.x = 0.9 * (1 - rise);
+        if (P.shieldArm) P.shieldArm.rotation.x = -0.5 * (1 - rise);
+        if (P.torso) P.torso.rotation.x = 0;
+        return;
+      }
+
+      const amp = this._hitClass === 'heavy' ? 1.6 : 1; // heavy hits reel harder
+      if (P.swordArm) P.swordArm.rotation.x = 0.4 * amp * p;
+      if (P.shieldArm) P.shieldArm.rotation.x = -0.3 * amp * p;
+      this.model.rotation.x = -0.18 * amp * p;
       return;
     }
 
@@ -946,8 +1359,9 @@ export class Player {
     const windup = def.startup;
     const activeEnd = def.startup + def.active;
 
-    if (this.attackKind === 'heavy' || this.attackKind === 'plunge') {
-      // Massive Overhead Leaping Chop
+    if (this.attackKind === 'heavy' || this.attackKind === 'plunge' || this.attackKind === 'crit_backstab') {
+      // Massive Overhead Leaping Chop (backstab reuses it — the big
+      // commitment swing from behind reads right for both)
       if (t < windup) {
         const p = easeOut(t / windup);
         P.swordArm.rotation.x = 0.15 + 2.3 * p;
@@ -978,8 +1392,9 @@ export class Player {
         P.swordArm.rotation.z = -0.6 + 0.6 * p;
       }
       P.shieldArm.rotation.x = -0.25;
-    } else if (this.attackKind === 'combo_2') {
-      // Combo 3: Forward Lunging Power Thrust
+    } else if (this.attackKind === 'combo_2' || this.attackKind === 'crit_riposte') {
+      // Combo 3: Forward Lunging Power Thrust (riposte is the same stab —
+      // the punish for a parry reads as a committed thrust either way)
       if (t < windup) {
         const p = easeOut(t / windup);
         P.swordArm.rotation.x = 0.15 + 0.6 * p;
@@ -995,7 +1410,7 @@ export class Player {
       }
       P.shieldArm.rotation.x = 0.4;
     } else {
-      // Combo 0: Horizontal Slash Right to Left
+      // Combo 0: Horizontal Slash Right to Left (also the sprint strike)
       if (t < windup) {
         const p = easeOut(t / windup);
         P.swordArm.rotation.x = 0.15 + 1.2 * p;

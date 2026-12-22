@@ -71,5 +71,19 @@ Still owed:
 Docs: `GameMenus.jsx` controls list updated with R / Shift tap-vs-hold /
 Q-charge / backstab / riposte rows — DONE ✅
 
-## From `ashen-ai` — owner: ME
-*(fill in when the agent reports its needed hooks)*
+## From `ashen-ai` — owner: ME (Engine/Player pass, after `ashen-gfx` releases `Engine.js`)
+
+Everything else is already satisfied: `onSlashVfx`, `onShockwave`, `onRoar`,
+`onTeleport`, `onPhase2`/`onPhaseTransition` all exist in Engine and are called
+with `?.()`. ✅
+
+Still owed:
+1. **`hooks.onCast?.()`** — the hexer husk's cast hook has no Engine
+   implementation (currently a silent no-op). Add it: suggestion
+   `this.audio.huskWindup({ pos })` on windup and a violet flash from
+   `VfxSystem` if cheap. Hexer spawns: `(-44,-46)`, `(-36,64)`, `(34,-18)`,
+   `(-10,-70)`, `(-19,11)`.
+2. **Bolt hit feedback** — `Player.takeDamage` already plays `playerHurt`; a
+   dedicated `boltImpact({ pos })` one-shot can wait for a wave-2 audio ask.
+3. AI difficulty tuning lives in `CONFIG.ai.huskDefaults` + `ai/archetypes.js`
+   — revisit after a playtest, not before.

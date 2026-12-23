@@ -145,6 +145,96 @@ export function riposteCrunch(ctx, cache, dest) {
   return 0.8;
 }
 
+/**
+ * Guard break — the shield/stance getting CRUSHED (stamina gone, guard
+ * stagger). Reads as woody/ceramic splintering, not metal: block() is a
+ * dull plate scrape and parry() a bright chime, so this one leads with a
+ * dry mid crack + ceramic splinter ticks and only a brief rim rattle.
+ */
+export function guardBreak(ctx, cache, dest) {
+  // woody/ceramic crack — fast high-mid snap with a hard decay
+  noiseBurst(ctx, cache, dest, {
+    dur: rnd(0.07, 0.1), vol: rnd(0.3, 0.38), f0: jitter(1900, 0.15), f1: rnd(750, 950),
+    type: 'bandpass', Q: 1.3,
+  });
+  // splinter ticks — the material failing in shards
+  const n = 2 + Math.floor(rnd(0, 3));
+  for (let i = 0; i < n; i += 1) {
+    noiseBurst(ctx, cache, dest, {
+      dur: rnd(0.015, 0.03), vol: rnd(0.1, 0.17), f0: rnd(2800, 4600),
+      type: 'bandpass', Q: 3, delay: rnd(0.01, 0.12),
+    });
+  }
+  // wooden body of the shield/stave snapping — pitched, unlike a clang
+  tone(ctx, dest, { freq: jitter(340, 0.12), freqEnd: rnd(190, 230), dur: 0.12, type: 'triangle', vol: 0.2 });
+  // brief metallic rim rattle — short clusters, quickly spent
+  for (let i = 0; i < 3; i += 1) {
+    metalCluster(ctx, dest, {
+      base: rnd(900, 1400), dur: rnd(0.05, 0.09), vol: rnd(0.07, 0.11),
+      partials: [1, 1.71, 2.43], delay: rnd(0.05, 0.2),
+    });
+  }
+  // low thud — the guard's weight hitting the floor
+  tone(ctx, dest, { freq: jitter(88, 0.1), freqEnd: rnd(46, 56), dur: 0.2, type: 'sine', vol: 0.3 });
+  return 0.7;
+}
+
+/**
+ * Bolt impact — the hexer's violet arcane bolt landing. Deliberately
+ * bright and airy against fleshHit()'s low-mid wet slap: no bone crack,
+ * no body sub — a high sizzle decaying into a soft concussive pop with
+ * a thin magic shimmer so it never reads as a physical hit.
+ */
+export function boltImpact(ctx, cache, dest) {
+  // arcane sizzle — bright noise sweeping down fast (the hex burning out)
+  noiseBurst(ctx, cache, dest, {
+    dur: rnd(0.18, 0.26), vol: rnd(0.2, 0.26), f0: jitter(6200, 0.12), f1: rnd(2400, 3200),
+    type: 'bandpass', Q: 1.1,
+  });
+  // crackle sparks riding the sizzle
+  const n = 3 + Math.floor(rnd(0, 3));
+  for (let i = 0; i < n; i += 1) {
+    noiseBurst(ctx, cache, dest, {
+      dur: rnd(0.01, 0.025), vol: rnd(0.05, 0.1), f0: rnd(5000, 8000),
+      type: 'highpass', delay: rnd(0.02, 0.2),
+    });
+  }
+  // soft concussive pop — mid sine, quick and round, no weight
+  tone(ctx, dest, { freq: jitter(340, 0.12), freqEnd: rnd(120, 150), dur: rnd(0.1, 0.14), type: 'sine', vol: 0.22 });
+  // violet shimmer: thin detuned highs, the "magic" signature
+  const f = rnd(1500, 1900);
+  tone(ctx, dest, { freq: f, freqEnd: f * 0.82, dur: 0.16, type: 'triangle', vol: 0.07 });
+  tone(ctx, dest, { freq: f * 1.5, freqEnd: f * 1.28, dur: 0.13, type: 'sine', vol: 0.05, delay: 0.02 });
+  return 0.6;
+}
+
+/**
+ * Backstab — the vicious critical from behind. Heavier than riposte():
+ * a longer, deeper sub drop (30 Hz floor vs riposte's ~40), a brutal
+ * piercing transient on the attack, a wetter low-mid crunch (flesh, not
+ * leather/bone ticks), and deliberately NO dark-metal after-ring — the
+ * riposte keeps its post-parry clang, the backstab stays organic.
+ */
+export function backstab(ctx, cache, dest) {
+  // brutal transient — the blade going in: hard, very short, high
+  noiseBurst(ctx, cache, dest, { dur: 0.03, vol: rnd(0.26, 0.34), f0: jitter(3600, 0.15), type: 'highpass' });
+  // sub drop — deeper and longer than riposte's
+  tone(ctx, dest, { freq: rnd(82, 96), freqEnd: rnd(29, 35), dur: rnd(0.4, 0.5), type: 'sine', vol: 0.5 });
+  // wet crunch — lower, longer sweep than riposte (flesh tearing)
+  noiseBurst(ctx, cache, dest, {
+    dur: rnd(0.28, 0.36), vol: 0.34, f0: jitter(1900, 0.14), f1: rnd(300, 400),
+    type: 'bandpass', Q: 2.4,
+  });
+  // wet body — a low-mid squelch layer riposte doesn't have
+  noiseBurst(ctx, cache, dest, {
+    dur: rnd(0.16, 0.22), vol: rnd(0.14, 0.19), f0: jitter(620, 0.15), f1: rnd(280, 340),
+    type: 'bandpass', Q: 1.6, delay: 0.03,
+  });
+  // one bone tick, later and duller than riposte's pair
+  noiseBurst(ctx, cache, dest, { dur: 0.03, vol: 0.12, f0: rnd(2000, 2800), type: 'bandpass', Q: 2, delay: rnd(0.08, 0.14) });
+  return 1.0;
+}
+
 /* ===================== MOVEMENT ===================== */
 
 /** Dodge roll — cloth/leather whoosh + armor jingle. */

@@ -80,6 +80,9 @@ export const AUDIO = {
     block: 0.08,
     parry: 0.25,
     riposte: 0.3,
+    backstab: 0.35,     // the meaner critical — hottest single hit
+    guardBreak: 0.2,    // a stagger opening (either side) matters
+    boltImpact: 0.1,    // hexer chip damage — like hit, a touch lighter
     hurt: 0.3,
     windup: 0.07,
     shockwave: 0.25,

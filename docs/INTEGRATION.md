@@ -61,12 +61,12 @@ Still owed — ALL DONE ✅ (wired by me in the post-graphics Engine/Player pass
    plays `audio.backstab({pos})` when the bank has it, else `audio.riposte({pos})`,
    with 0.14 s hit-stop, 0.55 shake and heavy impact VFX — and skips the generic
    hit/clash pair so the critical gets its own beat.
-2. ✅ **Backstab** — distinct one-shot requested from the audio agent (session
-   follow-up in flight); Engine's call is `?.`-safe either way.
+2. ✅ **Backstab** — distinct one-shot LANDED (`audio.backstab({pos})` now
+   exists in the audio bank); Engine's `?.`-safe call needs no fallback.
 3. ✅ **Guard break** — `Player.takeDamage` guard-break branch emits
    `hooks.onGuardBreak(position)`; Engine implements it with
-   `audio.guardBreak({pos})` (falls back to `audio.block({pos})` until the sound
-   lands) + 0.4 shake + shield sparks.
+   `audio.guardBreak({pos})` (sound LANDED — the temporary `audio.block({pos})`
+   fallback can be removed) + 0.4 shake + shield sparks.
 4. ✅ **Charge commit** — verified: `Player._startAttack` fires
    `hooks.onSwing(heavySwing)` where `heavySwing = isHeavy || isPlunge || crit`
    (Player.js), and Engine maps it to `audio.swing(heavy, { pos })` — the
@@ -91,8 +91,7 @@ Still owed:
    `onCast → vfx.spawnCastFlash(husk.position)` — a violet flare + spark lift
    at the caster's chest (VfxSystem dedicated `_psCast` pool).
 2. **Bolt hit feedback** — `Player.takeDamage` already plays `playerHurt`;
-   `boltImpact({ pos })` requested from the audio agent (follow-up in flight),
-   Engine wiring to follow when it lands.
+   `boltImpact({ pos })` LANDED in the audio bank — Engine wiring can go in.
 3. AI difficulty tuning lives in `CONFIG.ai.huskDefaults` + `ai/archetypes.js`
    — revisit after a playtest, not before.
 

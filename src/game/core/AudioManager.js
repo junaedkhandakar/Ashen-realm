@@ -450,6 +450,33 @@ export class AudioManager {
     this._run('sfx', opts.pos, (d) => SFX.riposteCrunch(this.ctx, this.cache, d));
   }
 
+  /**
+   * Guard break — shield/stance crushed (player stamina gone mid-guard,
+   * or an enemy poise break). Woody/ceramic crack + rim rattle: distinct
+   * from block()'s dull plate scrape and parry()'s bright chime.
+   */
+  guardBreak(opts = {}) {
+    this._bump(AUDIO.heat.guardBreak);
+    this._run('sfx', opts.pos, (d) => SFX.guardBreak(this.ctx, this.cache, d));
+  }
+
+  /** Hexer bolt impact — arcane sizzle + soft pop (projectile lands). */
+  boltImpact(opts = {}) {
+    this._bump(AUDIO.heat.boltImpact);
+    this._run('sfx', opts.pos, (d) => SFX.boltImpact(this.ctx, this.cache, d));
+  }
+
+  /**
+   * Backstab — the vicious critical from behind: deeper, wetter and more
+   * transient-heavy than riposte(). Ducks the ambience like a riposte so
+   * the beat lands.
+   */
+  backstab(opts = {}) {
+    this._bump(AUDIO.heat.backstab);
+    this.mixer?.duckStinger(0.18, 0.6);
+    this._run('sfx', opts.pos, (d) => SFX.backstab(this.ctx, this.cache, d));
+  }
+
   /** Ground shockwave (boss slams). */
   shockwave(opts = {}) {
     this._bump(AUDIO.heat.shockwave);

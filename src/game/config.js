@@ -173,6 +173,15 @@ export const CONFIG = {
       iframes: 0.26,      // invulnerability window (seconds, from dodge start)
       speed: 9.5,
     },
+    /* ==== PROGRESSION (agent:ashen-prog) ====
+       maxCharges/amount are the BASELINE: CommitQuest._applyPerks()
+       deepens maxCharges per Great Rune flask upgrade + Estus Shard
+       found, and rewrites amount to 45% of the live max HP (exactly
+       45 at the 100 HP start) — Player reads both live every call.
+       startup/recovery are untouched on purpose: with the gulp
+       applying at 0.55 s, a sip trades against the stalker's 0.4 s
+       windup, the hexer's 0.95 s cast and the boss heal-punish AI —
+       readable risk, never a free heal. */
     heal: {
       maxCharges: 3,
       amount: 45,
@@ -182,9 +191,17 @@ export const CONFIG = {
     hitInvuln: 0.35,      // post-hit grace so you can't be stun-locked
   },
 
-  /* ---- Ordinary enemy: Hollow Husk ---- */
+  /* ---- Ordinary enemy: Hollow Husk ----
+     ==== PROGRESSION (agent:ashen-prog) ====
+     HP tuned against combat/moves.js: the level-1 3-hit chain deals
+     18+24+34 = 76, so a grunt at 80 survives a bare combo with 4 HP
+     and dies to the follow-up poke (was 90 → four-plus hits, spongy
+     for the tutorial zone); the Cinders flame blade (×1.5 → 114)
+     turns that into a clean one-combo kill, which is the point of the
+     first Great Rune. Damage stays 12: with a 0.62 s telegraph it is
+     the textbook attack the early game teaches you to read. ---- */
   husk: {
-    maxHealth: 90,           // souls-like grunt: ~4 light hits
+    maxHealth: 80,           // souls-like grunt: one full light combo + a poke
     miniBossMaxHealth: 260,  // arena guardian mini-bosses
     walkSpeed: 2.6,
     chaseSpeed: 3.4,
@@ -200,39 +217,61 @@ export const CONFIG = {
     radius: 0.55,
     knockbackResist: 0.5,
     maxAttackers: 3,        // concurrent swing budget (scales up on big aggro pulls)
-    /* Scattered grunt spawns — 16 Hollow Husks in themed clusters:
-       graveyard NW, gallows SE, hamlet SW, roadside pairs, plaza ruins and
-       the great-gate sentries. Every point sits >13m from a guardian arena
-       center, >18m from the player spawn (0, 150), >10m from the main
-       bonfire (0, 146) and every checkpoint fire (g.z + 14), ≥6m from any
-       other spawn and ≥0.95m from every SceneBuilder / CommitQuest /
-       Bonfire collider — so resting or respawning never lands the player
-       inside a husk's 13m aggro. Verified by script against the live
-       collider list. */
+    /* Scattered grunt spawns — 19 pilgrim-road husks of the 49 total
+       (==== PROGRESSION (agent:ashen-prog) pass ====):
+         EARLY  — the pilgrim spine teaches 1v1 first: two lone plain
+                  husks at (3, 96) and (−5, 68), ~30 m apart so the
+                  second never joins the first lesson; the plaza's
+                  first contact is melee-only (the hexer moved out).
+         MID    — side clusters mix archetypes (brutes + stalkers in
+                  hamlet/gallows, hexers parked at the graveyard NW,
+                  hamlet SW, roadside NE and north-road flanks), the
+                  plaza ruins hold plain husks only.
+         LATE   — the north road to the sanctum gate becomes a gauntlet:
+                  hexer + stalker, then a second brute joining the gate
+                  sentry (packs read as pressure, attack tokens keep
+                  swings turn-based).
+         BELT/FAR — warband trios unchanged (brute/stalker/husk).
+       Every point sits >13m from a guardian arena center, >18m from
+       the player spawn (0, 150), >10m from the main bonfire (0, 146)
+       and every checkpoint fire (g.z + 14), ≥6m from any other spawn
+       and ≥0.95m from every SceneBuilder / CommitQuest / Bonfire
+       collider — so resting or respawning never lands the player
+       inside a husk's 13m aggro (scripted worst case is actually
+       15.3m: (-13,-100) to the sanctum-approach fire). Verified by
+       script (verify-progression.mjs). */
     spawns: [
-      /* Graveyard cluster — north-west */
+      /* Graveyard cluster — north-west (mid) */
       { x: -56, z: -30, type: 'stalker' },
       { x: -44, z: -46, type: 'hexer' }, /* ==== AI (agent:ashen-ai): ranged warden retag ==== */
       { x: -66, z: -18, type: 'stalker' },
-      /* Gallows cluster — south-east */
+      /* Gallows cluster — south-east (mid) */
       { x: 58, z: 34, type: 'brute' },
       { x: 46, z: 46 },
       { x: 66, z: 14, type: 'stalker' },
-      /* Hamlet cluster — south-west */
+      /* Hamlet cluster — south-west (mid) */
       { x: -50, z: 52, type: 'brute' },
       { x: -66, z: 32 },
       { x: -36, z: 64, type: 'hexer' }, /* ==== AI (agent:ashen-ai): ranged warden retag ==== */
+      /* Pilgrim spine, SOUTH road — early teaching pair (agent:ashen-prog):
+         lone plain husks, 21 m apart, first fights of the run */
+      { x: 3, z: 96 },
+      { x: -5, z: 68 },
       /* Roadside pair — north-east spur */
       { x: 26, z: -8, type: 'stalker' },
       { x: 34, z: -18, type: 'hexer' }, /* ==== AI (agent:ashen-ai): ranged warden retag ==== */
-      /* Roadside pair — pilgrim spine, north road */
+      /* Pilgrim spine, north road — late gauntlet toward the sanctum
+         (agent:ashen-prog: hexer + stalker hold, gate sentry doubled) */
       { x: -10, z: -70, type: 'hexer' }, /* ==== AI (agent:ashen-ai): ranged warden retag ==== */
       { x: 9, z: -84, type: 'stalker' },
-      /* Rune-plaza ruins */
-      { x: -19, z: 11, type: 'hexer' }, /* ==== AI (agent:ashen-ai): ranged warden retag ==== */
+      /* Rune-plaza ruins — first plaza contact stays melee-only:
+         the old hexer here retagged plain (agent:ashen-prog) so the
+         hub teaches the 3-hit chain before anything shoots back */
+      { x: -19, z: 11 },
       { x: 14, z: -6 },
-      /* Great-gate sentry */
+      /* Great-gate sentry — now a pair of brutes (agent:ashen-prog) */
       { x: -13, z: -100, type: 'brute' },
+      { x: -20, z: -92, type: 'brute' },
       /* Outer-belt camps (map expansion) — pass sentries + belt patrols.
          Every point sits on a cliff-line pass or clear belt: >68m from any
          guardian centre, >6m from every other spawn, outside all rock
@@ -287,7 +326,15 @@ export const CONFIG = {
       tint: { hue: 0.08, sat: 0.17, light: 0.34 },  // dark iron-green hide
       emissive: 0x140d06,
       stats: {
-        maxHealth: 240, walkSpeed: 2.2, chaseSpeed: 3.1, attackRange: 2.6,
+        /* ==== PROGRESSION (agent:ashen-prog) ==== 240 → 220: the brute is
+           a poise/DPS-check wall (0.8 s windup, 22 dmg, 0.85 resist) and it
+           must OUT-LAST the player's trading window: at level 1 the 3-hit
+           chain is 18+24+34 = 76, so 240 soaked 3.2 full combos against a
+           knight who only has 100 HP to trade — the fight dragged past the
+           point where reads matter. 220 trims that to 2.9 combos (and 1.9
+           once the Cinders blade ×1.5 lands), while it stays the tankiest
+           grunt on the road. */
+        maxHealth: 220, walkSpeed: 2.2, chaseSpeed: 3.1, attackRange: 2.6,
         attackDamage: 22, windup: 0.8, active: 0.14, recover: 0.85,
         cooldown: 1.1, radius: 0.7, knockbackResist: 0.85,
       },
@@ -433,9 +480,17 @@ export const CONFIG = {
 
   /* ---- Horse / mount (Elden Ring "Torrent" style) ----
      Press H: summon the steed beneath you (mount). Press H again: dismount
-     and it vanishes. No follower — it exists only while summoned. */
+     and it vanishes. No follower — it exists only while summoned.
+     ==== PROGRESSION (agent:ashen-prog) ==== mount RULES live in
+     Horse.js (cooldown, combat states, empty stamina, sealed guardian
+     rings, the sanctum) — this block only tunes the ride itself. */
   horse: {
-    gallopSpeed: 15.5,   // mounted travel speed (player sprint is 8.2)
+    /* 15.5 → 16.5 m/s: ~2× the 8.2 sprint. The steed is the answer to
+       the 400–500 m hops between the inner road and the outer belt
+       valleys (far bonfires at ±258/±254), and it outruns even the
+       stalker's 4.7 chase speed so mounting mid-aggro is a real escape. */
+    gallopSpeed: 16.5,  // mounted travel speed (player sprint is 8.2)
+    summonCooldown: 1.2, // seconds — no H-mashing; also gates the escape use
     height: 1.9,         // normalize the rigged GLB to this height (m)
     yawOffset: 0,        // rotate the model so its head faces travel (-Z) — tune
     mountHeight: 0.74,   // rider origin height: seated hips (0.48 above the
@@ -447,7 +502,8 @@ export const CONFIG = {
     idleRange: [0, 54],  // breathe/sway loop — the sway naturally repeats at
                          // frame 52-54, so this loop has ~zero seam
     walkRange: [82, 142],// clean stride segment — tune if the pop shows
-    gallopTimeScale: 1.4,// stride loops in 1.0 s at 1× (60 fps take) → 0.71 s
+    gallopTimeScale: 1.5,// stride loops faster to match the 16.5 m/s gallop
+                         // (feet shouldn't slide at the raised top speed)
     camLift: 0.8,        // look target rides up to frame horse + taller seat
     camDist: 2.6,        // pull back so the whole steed reads in frame
     // procedural fallback look (used ONLY if /models/horse.glb fails to load)
@@ -459,14 +515,23 @@ export const CONFIG = {
   /* ---- Runes + leveling (souls currency) ----
      Runes drop from every kill, bank to the save, and are spent at a
      bonfire to gain a level. Each level raises max HP, max stamina and
-     attack above the CONFIG.player baseline (see Engine._applyProgressStats). */
+     attack above the CONFIG.player baseline (see Engine._applyProgressStats).
+     ==== PROGRESSION (agent:ashen-prog) ==== curve retuned for the new
+     combat/AI pass: the first ten levels now cost 60/105/150/…/420
+     (was 120/210/…/840) so a rookie finds their first 4–5 levels inside
+     the opening hour instead of grinding the plaza, while the +45/level
+     step still steepens — level 20→21 runs 915, level 30→31 1,365, so
+     mid/late levels keep their souls-like weight. Income went up with
+     it: husks 14 → 16 (≈10% faster early levels), wardens 150 → 180
+     and guardians 340 → 440 so a boss kill still buys 1–2 levels at the
+     point in the curve where you fight it (levels 5→7 run 240/285). */
   runes: {
-    perHusk: 14,         // grunt husk kill
-    perWarden: 150,      // mini-boss orb-warden (executioner / warden)
-    perGuardian: 340,    // guardian boss (malikor / valkyr / colossus / herald)
+    perHusk: 16,         // grunt husk kill (was 14)
+    perWarden: 180,      // mini-boss orb-warden (executioner / warden)
+    perGuardian: 440,    // guardian boss (malikor / valkyr / colossus / herald)
     perSovereign: 1200,  // the final boss
-    levelBase: 120,      // runes to advance from level 1 -> 2
-    levelStep: 90,       // extra cost per level after that
+    levelBase: 60,       // runes to advance from level 1 -> 2 (was 120)
+    levelStep: 45,       // extra cost per level after that (was 90)
     healthPerLevel: 24,  // max-HP gain per level above 1
     staminaPerLevel: 14, // max-stamina gain per level above 1
     attackPerLevel: 5,   // attack-power gain per level above 1
@@ -567,11 +632,20 @@ export const CONFIG = {
        bites off a 436 HP pool. Enemy max-HP scales at spawn and on every
        bonfire respawn; ALL enemy damage scales at the Player.takeDamage
        funnel; bosses use the gentler curve so fights stretch instead of
-       turning into sponges. */
+       turning into sponges.
+       ==== PROGRESSION (agent:ashen-prog) ==== both curves trimmed
+       (hp 0.16 → 0.14, dmg 0.22 → 0.18) because the level curve above
+       just got ~2× cheaper: players now arrive at each zone HIGHER level,
+       and untrimmed per-level scaling would quietly raise that zone's
+       difficulty as a side effect of leveling faster. Trimming keeps
+       "difficulty per place" constant while "power per level" stays as
+       designed. Damage also had headroom: at 0.22 the squad-token AI,
+       hexer chip and boss heal-punish stack into unavoidable chip, and
+       estus now heals a percentage of a pool that grows per level. */
     threat: {
-      hpPerLevel: 0.16,     // grunt/mini-boss max-HP multiplier per level above 1
+      hpPerLevel: 0.14,     // grunt/mini-boss max-HP multiplier per level above 1
       bossHpPerLevel: 0.10, // boss max-HP multiplier per level above 1
-      dmgPerLevel: 0.22,    // incoming-damage multiplier per level above 1
+      dmgPerLevel: 0.18,    // incoming-damage multiplier per level above 1
       maxMult: 5,           // hard cap on every curve
     },
     huskFlankArc: 0.9,        // radians of arc husks try to spread around player
@@ -616,15 +690,22 @@ export const CONFIG = {
       },
       {
         x: -1.7, z: 137.4,
-        text: 'E drinks the flask. Three charges. Waste none.',
+        text: 'E drinks the flask. It mends what ails you — but sip in a face, and the face bites back.',
       },
       {
         x: 1.7, z: 135.4,
         text: 'Tab binds your gaze to a foe.',
       },
       {
-        x: 0, z: 133.2,      // yard exit, facing the road north
-        text: 'Four Orbs lie in the four corners, each guarded by a corrupted champion. Take them. Then take the crown.',
+        x: -1.7, z: 133.4,
+        // ==== PROGRESSION (agent:ashen-prog) ==== the steed was a hidden
+        // mechanic — one marker teaches the H contract and the cooldown,
+        // placed at the yard exit where the road ahead first opens up.
+        text: 'H calls the spectral steed. It will not carry you into a sealed arena, nor an empty breath.',
+      },
+      {
+        x: 0, z: 131.2,      // yard exit, facing the road north
+        text: 'Six Orbs lie in the six corners, each guarded by a corrupted champion. Take them. Then take the crown.',
       },
     ],
   },

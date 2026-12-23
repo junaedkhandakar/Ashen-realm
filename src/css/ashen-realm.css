@@ -68,6 +68,42 @@
   background: rgba(3, 4, 7, 0.72);
 }
 
+/* Title screen: deeper top/bottom letterbox wash + drifting embers
+   behind the logo (embers are hidden entirely under reduced motion) */
+.ash-screen-title {
+  background: linear-gradient(
+    180deg,
+    rgba(4, 5, 9, 0.78) 0%,
+    rgba(4, 5, 9, 0.42) 42%,
+    rgba(4, 5, 9, 0.82) 100%
+  );
+  overflow: hidden;
+}
+
+.ash-embers {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.ash-ember {
+  position: absolute;
+  bottom: -10px;
+  border-radius: 50%;
+  background: radial-gradient(circle, #ffbe78 0%, rgba(255, 140, 50, 0) 72%);
+  opacity: 0;
+  animation-name: ash-ember-rise;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+@keyframes ash-ember-rise {
+  0% { transform: translateY(0) scale(1); opacity: 0; }
+  12% { opacity: 0.85; }
+  70% { opacity: 0.5; }
+  100% { transform: translateY(-102vh) scale(0.55); opacity: 0; }
+}
+
 @keyframes ash-fade-in {
   from { opacity: 0; }
   to { opacity: 1; }
@@ -134,7 +170,11 @@
   border: 1px solid var(--ash-border);
   border-radius: 2px;
   cursor: pointer;
-  transition: all 0.22s ease;
+  /* transform is deliberately excluded: framer-motion drives it
+     (whileHover/whileTap) and a CSS transition on it would fight the
+     rAF interpolation frame by frame. */
+  transition: background 0.22s ease, border-color 0.22s ease,
+    color 0.22s ease, box-shadow 0.22s ease;
   text-transform: uppercase;
 }
 
@@ -173,17 +213,57 @@
 /* ---------- Panels ---------- */
 
 .ash-panel {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 22px;
   padding: 36px 44px;
-  background: var(--ash-bg);
+  /* layered glass: cool top wash over the obsidian base, blurred
+     backdrop, hairline top catch, inner glow */
+  background: linear-gradient(180deg, rgba(17, 21, 36, 0.66), rgba(7, 9, 15, 0.88));
   border: 1px solid var(--ash-border);
   border-radius: 4px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow:
+    0 24px 60px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(210, 224, 255, 0.07),
+    inset 0 0 44px rgba(122, 152, 196, 0.05);
   max-width: 560px;
   width: 100%;
+  /* Never taller than the viewport — long panels (controls list)
+     scroll internally instead of clipping at 768px. */
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(168, 192, 255, 0.35) transparent;
+}
+
+/* Diagonal corner brackets — the engraved-ledger detail */
+.ash-panel::before,
+.ash-panel::after {
+  content: "";
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  border: 1px solid rgba(168, 192, 255, 0.38);
+  pointer-events: none;
+}
+
+.ash-panel::before {
+  top: 6px;
+  left: 6px;
+  border-right: 0;
+  border-bottom: 0;
+}
+
+.ash-panel::after {
+  bottom: 6px;
+  right: 6px;
+  border-left: 0;
+  border-top: 0;
 }
 
 .ash-panel-wide {
@@ -194,8 +274,23 @@
   font-family: var(--ash-font-display);
   font-size: 1.5rem;
   letter-spacing: 0.3em;
+  text-indent: 0.3em; /* optical centring: cancels trailing letter-space */
   color: #e8ecf6;
   margin: 0;
+  padding-bottom: 13px;
+  position: relative;
+}
+
+.ash-panel-title::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  width: 72px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--ash-accent-bright), transparent);
+  box-shadow: 0 0 8px rgba(168, 192, 255, 0.5);
 }
 
 .ash-panel-text {
@@ -243,6 +338,24 @@
   color: #e8c26a;
 }
 
+/* Level-up pulse on the Level row after a successful tryLevelUp()
+   (the engine's `levelUp` event is never emitted — this is the
+   bonfire menu's own confirmation beat). */
+.ash-bonfire-levelup {
+  animation: ash-bonfire-levelup 1.3s ease-out both;
+}
+
+@keyframes ash-bonfire-levelup {
+  0% {
+    background: rgba(232, 194, 106, 0.28);
+    box-shadow: inset 0 0 22px rgba(232, 194, 106, 0.35);
+  }
+  100% {
+    background: transparent;
+    box-shadow: inset 0 0 0 rgba(232, 194, 106, 0);
+  }
+}
+
 .ash-bonfire-gains {
   font-family: var(--ash-font-body);
   font-size: 0.92rem;
@@ -263,10 +376,27 @@
 }
 
 .ash-loading-fill {
+  position: relative;
   height: 100%;
   background: linear-gradient(90deg, var(--ash-accent), var(--ash-accent-bright));
   box-shadow: 0 0 12px rgba(122, 152, 196, 0.8);
   transition: width 0.25s ease;
+  overflow: hidden;
+}
+
+/* Sweeping highlight so a stalled 0.1→0.35 stage still feels alive */
+.ash-loading-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+  transform: translateX(-100%);
+  animation: ash-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes ash-shimmer {
+  0% { transform: translateX(-100%); }
+  60%, 100% { transform: translateX(100%); }
 }
 
 .ash-loading-text {
@@ -275,6 +405,16 @@
   letter-spacing: 0.3em;
   color: var(--ash-accent);
   margin: 0;
+}
+
+/* Stage flavour line under the percentage (mapped to Engine.init's
+   fixed progress thresholds in GameMenus.jsx) */
+.ash-loading-stage {
+  font-family: var(--ash-font-display);
+  font-size: 0.68rem;
+  letter-spacing: 0.34em;
+  color: rgba(168, 192, 255, 0.55);
+  margin: -20px 0 0;
 }
 
 .ash-title-hint {
@@ -360,6 +500,14 @@
   flex-direction: column;
   gap: 10px;
   width: 100%;
+  /* 19 rows overflow a 768px display — scroll inside the list so the
+     CONTROLS title and BACK button stay pinned above/below it. */
+  max-height: min(52vh, 560px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(168, 192, 255, 0.35) transparent;
 }
 
 .ash-control-row {
@@ -397,6 +545,7 @@
   font-size: clamp(3rem, 9vw, 6.5rem);
   font-weight: 700;
   letter-spacing: 0.3em;
+  text-indent: 0.3em; /* optical centring: cancels trailing letter-space */
   color: #a12222;
   text-shadow: 0 0 40px rgba(161, 34, 34, 0.6);
   margin: 0;
@@ -408,18 +557,61 @@
   100% { opacity: 1; transform: scale(1); filter: blur(0); }
 }
 
+/* End-screen run stats — shared row block for death + victory
+   (EndStats in GameMenus.jsx supplies the dt/dd pairs). */
+.ash-death-stats,
+.ash-victory-stats {
+  display: flex;
+  gap: 38px;
+  margin: 0;
+}
+
+.ash-death-stats div,
+.ash-victory-stats div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+}
+
+.ash-death-stats dt,
+.ash-victory-stats dt {
+  font-family: var(--ash-font-body);
+  font-size: 0.7rem;
+  letter-spacing: 0.28em;
+  color: #97a0b6;
+}
+
+.ash-death-stats dd,
+.ash-victory-stats dd {
+  margin: 0;
+  font-family: var(--ash-font-display);
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: #e8ecf6;
+  text-shadow: 0 0 18px rgba(122, 152, 196, 0.35), 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
+.ash-death-stats dd {
+  color: #e6d9d4;
+  text-shadow: 0 0 18px rgba(161, 34, 34, 0.4), 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
 .ash-screen-victory {
   background: radial-gradient(ellipse at center, rgba(20, 30, 50, 0.5), rgba(3, 4, 7, 0.9) 90%);
 }
 
+/* Entrance is framer-motion now (staged with the text + stats);
+   the old CSS animation would outrank framer's inline styles. */
 .ash-victory-title {
   font-family: var(--ash-font-display);
   font-size: clamp(1.6rem, 4.5vw, 3rem);
   letter-spacing: 0.24em;
+  text-indent: 0.24em;
   color: #d8e2f5;
   text-shadow: 0 0 34px rgba(122, 152, 196, 0.7);
   margin: 0;
-  animation: ash-fade-in 2s ease both;
 }
 
 .ash-victory-text {
@@ -454,6 +646,7 @@
 }
 
 .ash-bar {
+  position: relative; /* containing block for the ghost + fill layers */
   width: min(300px, 34vw);
   height: 10px;
   background: rgba(5, 6, 10, 0.78);
@@ -469,8 +662,23 @@
 }
 
 .ash-bar-fill {
+  position: relative;
+  z-index: 2; /* fill paints over the trailing ghost */
   height: 100%;
   transition: width 0.12s linear;
+}
+
+/* Damage "ghost" — white→red trail that drains toward the fill ~260ms
+   after a hit (the delay lives in GameHUD's useGhostBar hook). */
+.ash-bar-ghost {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  background: linear-gradient(180deg, rgba(255, 238, 228, 0.95), rgba(214, 74, 54, 0.88));
+  box-shadow: 0 0 9px rgba(255, 120, 90, 0.55);
+  transition: width 0.6s cubic-bezier(0.2, 0.7, 0.3, 1);
 }
 
 .ash-fill-health {
@@ -481,6 +689,92 @@
 .ash-fill-stamina {
   background: linear-gradient(180deg, #6abe7c, #3d8a4e);
   box-shadow: 0 0 8px rgba(106, 190, 124, 0.4);
+}
+
+/* ---- Screen-edge feedback (fixed layers; .ash-hud is pointer-events
+   none and the children inherit it) ---- */
+
+/* Per-hit red edge punch — re-keyed by the HUD so the one-shot
+   animation replays on every health drop; ends at opacity 0. */
+.ash-damage-flash {
+  position: fixed;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse at center,
+    transparent 38%,
+    rgba(160, 20, 16, 0.28) 76%,
+    rgba(150, 10, 8, 0.58) 100%
+  );
+  animation: ash-damage-flash 0.55s ease-out both;
+}
+
+@keyframes ash-damage-flash {
+  0% { opacity: 0.95; }
+  100% { opacity: 0; }
+}
+
+/* Low-HP warning veil — always mounted (so toggling never remounts),
+   pulsing only while ≤25% health remains. */
+.ash-hp-critical-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    ellipse at center,
+    transparent 44%,
+    rgba(140, 12, 12, 0.16) 72%,
+    rgba(120, 8, 8, 0.5) 100%
+  );
+  transition: opacity 0.5s ease;
+}
+
+.ash-veil-active {
+  opacity: 1;
+  animation: ash-veil-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes ash-veil-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+/* Low-HP warning on the bar itself — the border warms to ember red
+   and the glow breathes (the veil above carries the screen edge). */
+.ash-hud-lowhp .ash-bar-health {
+  border-color: rgba(232, 90, 70, 0.75);
+  animation: ash-lowhp-bar 1.1s ease-in-out infinite;
+}
+
+@keyframes ash-lowhp-bar {
+  0%, 100% { box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5), 0 0 6px rgba(232, 90, 70, 0.35); }
+  50% { box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5), 0 0 16px rgba(240, 110, 80, 0.8); }
+}
+
+/* Guard broken — stagger emphasis above the bars (bottom-anchored
+   box, so the bars below never shift). */
+.ash-guard-broken {
+  align-self: flex-start;
+  margin-bottom: 3px;
+  padding: 5px 14px;
+  font-family: var(--ash-font-display);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  color: #ffb3a0;
+  background: rgba(42, 8, 6, 0.72);
+  border: 1px solid rgba(220, 90, 60, 0.55);
+  border-radius: 2px;
+  text-shadow: 0 0 12px rgba(255, 90, 60, 0.7);
+  animation: ash-guard-broken 0.9s ease-in-out infinite alternate;
+}
+
+@keyframes ash-guard-broken {
+  from { opacity: 0.65; box-shadow: 0 0 0 rgba(255, 90, 60, 0); }
+  to { opacity: 1; box-shadow: 0 0 18px rgba(255, 90, 60, 0.45); }
 }
 
 .ash-estus {
@@ -506,8 +800,31 @@
   box-shadow: 0 0 10px rgba(255, 154, 60, 0.55);
 }
 
+/* Numeric count beside the diamonds — readable at a glance when the
+   flask runs dry (souls players count charges, not pixels). */
+.ash-estus-count {
+  align-self: center;
+  margin-left: 5px;
+  font-family: var(--ash-font-display);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: #c8cfdf;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+.ash-estus-dry .ash-estus-charge {
+  opacity: 0.5;
+  border-color: rgba(232, 150, 60, 0.18);
+}
+
+.ash-estus-dry .ash-estus-count {
+  color: #b46a5a;
+}
+
 /* ---- Runes + level (souls currency) ---- */
 .ash-runes {
+  position: relative; /* anchor for the floating +N pickups */
   display: flex;
   align-items: center;
   gap: 12px;
@@ -516,6 +833,36 @@
   font-family: 'Cinzel', 'Times New Roman', serif;
   letter-spacing: 0.06em;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+/* Rune pickup ticker — a "+N ✦" rises and fades above the readout
+   whenever a kill banks runes (positive deltas only; the JS in
+   GameHUD removes each item after 1.7s). */
+.ash-rune-gains {
+  position: absolute;
+  left: 2px;
+  bottom: calc(100% + 6px);
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 2px;
+  pointer-events: none;
+}
+
+.ash-rune-gain {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #ffd98a;
+  text-shadow: 0 0 10px rgba(255, 190, 90, 0.65), 0 1px 3px rgba(0, 0, 0, 0.9);
+  animation: ash-rune-rise 1.7s ease-out both;
+  white-space: nowrap;
+}
+
+@keyframes ash-rune-rise {
+  0% { opacity: 0; transform: translateY(6px); }
+  14% { opacity: 1; }
+  66% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(-18px); }
 }
 
 .ash-runes-level {
@@ -540,6 +887,89 @@
 .ash-hud-iframes .ash-bar-health {
   border-color: rgba(168, 192, 255, 0.8);
   box-shadow: 0 0 14px rgba(168, 192, 255, 0.35);
+}
+
+/* ---------- Great Rune quest tracker (top-right) ---------- */
+
+.ash-quest {
+  position: absolute;
+  top: calc(26px + env(safe-area-inset-top, 0px));
+  right: 28px;
+  z-index: 5;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 11px 16px 12px;
+  /* layered glass: cool top wash over the obsidian base */
+  background: linear-gradient(180deg, rgba(16, 20, 34, 0.68), rgba(6, 8, 14, 0.84));
+  border: 1px solid rgba(120, 140, 190, 0.22);
+  border-radius: 3px;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  box-shadow:
+    0 8px 26px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(210, 224, 255, 0.07);
+  animation: ash-quest-in 0.7s ease both;
+}
+
+@keyframes ash-quest-in {
+  from { opacity: 0; transform: translateX(14px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+.ash-quest-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.ash-quest-title {
+  font-family: var(--ash-font-display);
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.3em;
+  color: #8fa0c4;
+}
+
+.ash-quest-count {
+  font-family: var(--ash-font-display);
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: #e8ecf6;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+.ash-quest-pips {
+  display: flex;
+  gap: 7px;
+}
+
+/* Uncollected: dark socket. Collected: the rune's own colour (from
+   CommitQuest via --pip) with a soft glow — glanceable at 1366px. */
+.ash-quest-pip {
+  width: 12px;
+  height: 12px;
+  transform: rotate(45deg);
+  background: rgba(14, 17, 28, 0.9);
+  border: 1px solid rgba(120, 140, 190, 0.3);
+  border-radius: 2px;
+}
+
+.ash-quest-pip-on {
+  background: linear-gradient(135deg, var(--pip, #7d92c4), rgba(255, 255, 255, 0.3));
+  border-color: var(--pip, #7d92c4);
+  box-shadow: 0 0 10px rgba(168, 192, 255, 0.5);
+}
+
+.ash-quest-unsealed {
+  font-family: var(--ash-font-body);
+  font-size: 0.7rem;
+  letter-spacing: 0.2em;
+  color: #a8c0ff;
+  text-shadow: 0 0 10px rgba(168, 192, 255, 0.5);
 }
 
 /* ---------- Boss health bar ---------- */
@@ -572,6 +1002,7 @@
 }
 
 .ash-boss-track {
+  position: relative;
   height: 12px;
   background: rgba(5, 6, 10, 0.8);
   border: 1px solid rgba(120, 140, 190, 0.35);
@@ -580,7 +1011,21 @@
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
 }
 
+/* Same damage-ghost trick as the vitals bar (useGhostBar in GameHUD) */
+.ash-boss-ghost {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  background: linear-gradient(180deg, rgba(255, 238, 228, 0.95), rgba(214, 74, 54, 0.88));
+  box-shadow: 0 0 10px rgba(255, 120, 90, 0.55);
+  transition: width 0.6s cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
 .ash-boss-fill {
+  position: relative;
+  z-index: 2;
   height: 100%;
   background: linear-gradient(180deg, #b8c8e8, #6a7ca8);
   box-shadow: 0 0 12px rgba(122, 152, 196, 0.6);
@@ -590,6 +1035,81 @@
 .ash-boss-phase2 {
   background: linear-gradient(180deg, #e86a5a, #a82e2e);
   box-shadow: 0 0 14px rgba(220, 80, 60, 0.7);
+}
+
+/* Phase indicator under the bar: label left, hairline rule fills the
+   remainder so the block reads as one cinematic unit. */
+.ash-boss-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.ash-boss-phase {
+  font-family: var(--ash-font-display);
+  font-size: 0.64rem;
+  font-weight: 600;
+  letter-spacing: 0.34em;
+  color: #98a4c4;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  white-space: nowrap;
+}
+
+.ash-boss-phase-hot {
+  color: #ff9d8a;
+  text-shadow: 0 0 10px rgba(240, 90, 70, 0.65), 0 1px 2px rgba(0, 0, 0, 0.9);
+}
+
+.ash-boss-phase-rule {
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(122, 152, 196, 0.5), transparent);
+}
+
+/* ---------- Boss intro name card ---------- */
+
+.ash-boss-card {
+  position: absolute;
+  top: 32%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 6;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: min(760px, 90vw);
+  text-align: center;
+  animation: ash-boss-card 4.3s ease both; /* matches the controller timer */
+}
+
+.ash-boss-card-name {
+  font-family: var(--ash-font-display);
+  font-size: clamp(1.4rem, 3.6vw, 2.5rem);
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  text-indent: 0.3em; /* optical centring: cancels trailing letter-space */
+  color: #eef1fa;
+  text-shadow:
+    0 0 34px rgba(122, 152, 196, 0.7),
+    0 2px 6px rgba(0, 0, 0, 0.95);
+  margin: 0;
+}
+
+.ash-boss-card-rule {
+  width: min(420px, 64vw);
+  height: 1px;
+  margin-top: 16px;
+  background: linear-gradient(90deg, transparent, rgba(168, 192, 255, 0.85), transparent);
+  box-shadow: 0 0 14px rgba(168, 192, 255, 0.55);
+}
+
+@keyframes ash-boss-card {
+  0% { opacity: 0; transform: translate(-50%, -42%); }
+  12% { opacity: 1; transform: translate(-50%, -50%); }
+  78% { opacity: 1; }
+  100% { opacity: 0; transform: translate(-50%, -54%); }
 }
 
 /* ---------- Victory secret ending ---------- */
@@ -647,7 +1167,10 @@
   pointer-events: none;
   z-index: 6;
   animation: ash-toast-in 0.4s ease both;
-  white-space: nowrap;
+  /* Long commit/boss toasts wrap instead of overflowing at 1366px */
+  max-width: min(680px, 86vw);
+  text-align: center;
+  line-height: 1.45;
 }
 
 .ash-toast-rune {
@@ -872,6 +1395,67 @@
   }
 }
 
+/* Short displays (1366x768 and friends) — tighten vertical rhythm so
+   every menu fits without clipping; panels still scroll as a fallback. */
+@media (max-height: 860px) {
+  .ash-screen {
+    gap: 22px;
+    padding: 20px;
+  }
+
+  .ash-panel {
+    padding: 26px 34px;
+    gap: 16px;
+    max-height: calc(100vh - 40px);
+  }
+
+  .ash-panel-title {
+    font-size: 1.3rem;
+    padding-bottom: 10px;
+  }
+
+  .ash-logo {
+    gap: 6px;
+  }
+
+  .ash-logo-rune {
+    font-size: 1.5rem;
+  }
+
+  .ash-btn {
+    padding: 11px 30px;
+    min-height: 44px;
+    font-size: 0.9rem;
+  }
+
+  .ash-setting {
+    font-size: 0.95rem;
+  }
+
+  .ash-controls-list {
+    max-height: min(50vh, 520px);
+    gap: 7px;
+  }
+
+  .ash-control-row {
+    font-size: 0.92rem;
+  }
+
+  .ash-key {
+    padding: 5px 9px;
+    font-size: 0.78rem;
+  }
+
+  .ash-bonfire-stats {
+    padding: 14px 18px;
+    gap: 8px;
+  }
+
+  .ash-title-hint {
+    font-size: 0.88rem;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ash-screen,
   .ash-you-died,
@@ -881,7 +1465,14 @@
   .ash-intro,
   .ash-intro-title,
   .ash-tutorial-panel,
-  .ash-tutorial-hint {
+  .ash-tutorial-hint,
+  .ash-toast,
+  .ash-quest,
+  .ash-boss-bar,
+  .ash-boss-card,
+  .ash-guard-broken,
+  .ash-bonfire-levelup,
+  .ash-hud-lowhp .ash-bar-health {
     animation: none;
   }
 
@@ -890,5 +1481,34 @@
   .ash-loading-fill,
   .ash-intro-skip {
     transition: none;
+  }
+
+  /* Drifting embers are pure decoration — remove them outright. */
+  .ash-embers {
+    display: none;
+  }
+
+  /* One-shot feedback flashes would freeze visible: kill them. The
+     static low-HP veil stays (opacity 1) as non-moving information. */
+  .ash-damage-flash {
+    animation: none;
+    opacity: 0;
+  }
+
+  .ash-hp-critical-veil.ash-veil-active {
+    animation: none;
+    opacity: 1;
+  }
+
+  /* Damage ghost trails snap instead of draining. */
+  .ash-bar-ghost,
+  .ash-boss-ghost,
+  .ash-hp-critical-veil {
+    transition: none;
+  }
+
+  /* The shimmer sits parked off-fill with no animation. */
+  .ash-loading-fill::after {
+    animation: none;
   }
 }

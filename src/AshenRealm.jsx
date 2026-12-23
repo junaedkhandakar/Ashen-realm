@@ -22,7 +22,7 @@ import {
   GameIntroCinema,
   GameTutorialPanel,
 } from './game/ui/GameMenus.jsx';
-import { GameHUD, GameBossBar } from './game/ui/GameHUD.jsx';
+import { GameHUD, GameBossBar, GameBossCard } from './game/ui/GameHUD.jsx';
 
 /* ---- Game-only display fonts (Cinzel + Crimson Pro).
    Kept out of the initial index.html load so the portfolio
@@ -101,6 +101,17 @@ const AshenRealm = ({ onLeave }) => {
   const [tutorialMsg, setTutorialMsg] = useState(null);     // open reading panel
   const tutorialMsgRef = useRef(null);
   const toastTimerRef = useRef(null);
+  // Boss intro name card — the engine's `bossIntro` event carries no
+  // data, so the controller reads the name off getBossState() and
+  // holds the card for a few seconds (rendered only while playing).
+  const [bossCard, setBossCard] = useState(null);
+  const bossCardTimerRef = useRef(null);
+  // Last polled HUD/quest snapshots, kept fresh by the 100ms poll so
+  // the end screens can show run stats the moment death/victory lands.
+  const hudSnapRef = useRef(null);
+  const questSnapRef = useRef(null);
+  const [deathStats, setDeathStats] = useState(null);
+  const [victoryStats, setVictoryStats] = useState(null);
   // which screen to return to after settings/controls
   const [menuReturn, setMenuReturn] = useState('title');
   // bonfire level-up menu snapshot (level / runes / next cost)
@@ -131,6 +142,16 @@ const AshenRealm = ({ onLeave }) => {
       return undefined;
     }
 
+    /* Run snapshot for the end screens — reads the refs the HUD poll
+       keeps fresh (never engine state directly), so it is valid even
+       though the poll stops the instant we leave 'playing'. */
+    const runSnapshot = () => ({
+      level: hudSnapRef.current?.level ?? 1,
+      runes: hudSnapRef.current?.runes ?? 0,
+      commits: questSnapRef.current?.collectedCount ?? 0,
+      total: questSnapRef.current?.commits?.length ?? 0,
+    });
+
     const handleGameEvent = (name, data) => {
       // Audio bridge first: AudioManager maps engine events to stingers and
       // adaptive-music cues, deduped against the Engine's direct calls.
@@ -139,6 +160,7 @@ const AshenRealm = ({ onLeave }) => {
         engineRef.current?.input?.releasePointerLock();
         tutorialMsgRef.current = null;
         setTutorialMsg(null);
+        setDeathStats(runSnapshot()); // death screen run stats
         setScreenBoth('dead');
       } else if (name === 'bonfireRest') {
         setToast('The flame is kindled — health and estus restored');
@@ -182,6 +204,14 @@ const AshenRealm = ({ onLeave }) => {
         setToast(`✠ ${bName} SLAIN — ${perk}`);
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToast(''), 5000);
+      } else if (name === 'bossIntro') {
+        // Boss 3 crossing its trigger radius — cinematic name card. The
+        // event carries no data, so read the name off the sanctioned
+        // boss snapshot (the Sovereign is engaged by the time this fires).
+        const b = engineRef.current?.getBossState?.();
+        setBossCard({ id: Date.now(), name: b?.name || 'THE HOLLOW SOVEREIGN' });
+        if (bossCardTimerRef.current) clearTimeout(bossCardTimerRef.current);
+        bossCardTimerRef.current = setTimeout(() => setBossCard(null), 4300);
       } else if (name === 'bonfireMenu') {
         // Sit at the bonfire: open the level-up menu. Set the screen BEFORE
         // releasing pointer lock so the auto-pause handler (which only acts
@@ -192,6 +222,7 @@ const AshenRealm = ({ onLeave }) => {
         engineRef.current?.input?.releasePointerLock();
       } else if (name === 'victory') {
         engineRef.current?.input?.releasePointerLock();
+        setVictoryStats(runSnapshot()); // victory screen run stats
         setScreenBoth('victory');
       }
     };
@@ -218,6 +249,7 @@ const AshenRealm = ({ onLeave }) => {
 
     return () => {
       cancelled = true;
+      if (bossCardTimerRef.current) clearTimeout(bossCardTimerRef.current);
       engine.dispose();
       engineRef.current = null;
       if (import.meta.env.DEV) delete window.__ashen;
@@ -251,10 +283,16 @@ const AshenRealm = ({ onLeave }) => {
     const poll = () => {
       const engine = engineRef.current;
       if (!engine) return;
-      setHud(engine.getHudState());
+      const h = engine.getHudState();
+      const b = engine.getBossState();
+      const q = engine.getQuestState();
+      // Keep refs fresh for the death/victory stat snapshots.
+      hudSnapRef.current = h;
+      questSnapRef.current = q;
+      setHud(h);
       setInvulnerable(engine.isPlayerInvulnerable());
-      setBoss(engine.getBossState());
-      setQuest(engine.getQuestState());
+      setBoss(b);
+      setQuest(q);
     };
     poll();
     const id = setInterval(poll, 100);
@@ -361,6 +399,7 @@ const AshenRealm = ({ onLeave }) => {
     const engine = engineRef.current;
     if (!engine) return;
     document.activeElement?.blur?.();
+    setBossCard(null); // a stale intro card must not reappear on respawn
     if (!engine.enterGame()) return; // resets player, camera, and vitals
     setScreenBoth('playing');
     engine.input?.requestPointerLock();
@@ -441,8 +480,9 @@ const AshenRealm = ({ onLeave }) => {
 
       <GameVignette />
 
-      {screen === 'playing' && <GameHUD hud={hud} invulnerable={invulnerable} />}
+      {screen === 'playing' && <GameHUD hud={hud} invulnerable={invulnerable} quest={quest} />}
       {screen === 'playing' && <GameBossBar boss={boss} />}
+      {screen === 'playing' && <GameBossCard card={bossCard} />}
 
       {toast && screen === 'playing' && (
         <div className="ash-toast" role="status">
@@ -500,9 +540,9 @@ const AshenRealm = ({ onLeave }) => {
         <GameSettings settings={settings} onChange={setSettings} onBack={closeSubMenu} />
       )}
       {screen === 'controls' && <GameControls onBack={closeSubMenu} />}
-      {screen === 'dead' && <GameDeathScreen onRespawn={respawn} />}
+      {screen === 'dead' && <GameDeathScreen onRespawn={respawn} stats={deathStats} />}
       {screen === 'victory' && (
-        <GameVictoryScreen onRestart={restartGame} onLeave={leave} />
+        <GameVictoryScreen onRestart={restartGame} onLeave={leave} stats={victoryStats} />
       )}
 
       {/* Subtle connection back out of the game */}

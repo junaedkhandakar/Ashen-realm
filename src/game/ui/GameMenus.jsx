@@ -2,6 +2,8 @@
    THE LAST COMMIT — React UI layer.
    Menus (title / pause / settings / controls), loading
    and error states. The 3D scene renders beneath them.
+   Entrances are framer-motion; every one collapses to a
+   no-op under prefers-reduced-motion (see `enter` below).
    ============================================================ */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -9,40 +11,73 @@ import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
 
 /* ---------- Shared bits ---------- */
 
-function GameButton({ children, onClick, primary = false, ...rest }) {
+/* Build framer-motion enter props once a component has resolved its
+   reduced-motion preference. `reduce` → `initial: false`, which makes
+   framer render straight at the animate values (no transition at all),
+   so content is never hidden behind an animation the user asked us
+   to skip. Call inside the component; safe inside .map() loops. */
+const enter = (reduce, delay = 0, y = 14) =>
+  reduce
+    ? { initial: false }
+    : {
+        initial: { opacity: 0, y },
+        animate: { opacity: 1, y: 0 },
+        transition: { duration: 0.45, delay, ease: 'easeOut' },
+      };
+
+function GameButton({ children, onClick, primary = false, delay = 0, ...rest }) {
+  const reduce = useReducedMotion();
+  // motion.button keeps the exact <button> DOM (type, disabled, aria…)
+  // so focus behaviour and the existing .ash-btn CSS are untouched.
   return (
-    <button
+    <motion.button
       type="button"
       className={`ash-btn ${primary ? 'ash-btn-primary' : ''}`}
       onClick={onClick}
+      {...enter(reduce, delay, 16)}
+      whileHover={reduce ? undefined : { y: -1 }}
+      whileTap={reduce ? undefined : { scale: 0.985 }}
       {...rest}
     >
       {children}
-    </button>
+    </motion.button>
   );
 }
 
-function GameLogo() {
+function GameLogo({ delay = 0 }) {
+  const reduce = useReducedMotion();
   return (
-    <div className="ash-logo">
+    <motion.div className="ash-logo" {...enter(reduce, delay, -12)}>
       <span className="ash-logo-rune" aria-hidden="true">✠</span>
       <h1 className="ash-logo-title">THE LAST COMMIT</h1>
       <p className="ash-logo-sub">A SOULSLIKE OF THE FALLEN KINGDOM</p>
-    </div>
+    </motion.div>
   );
 }
 
 /* ---------- Loading ---------- */
 
 export function GameLoading({ progress = 0 }) {
+  const reduce = useReducedMotion();
   const pct = Math.round(progress * 100);
+  // Engine.init reports fixed stage thresholds (0.1 → 1.0); mirror them
+  // with flavour copy so the bar reads as a journey, not a download.
+  const stage =
+    progress < 0.35 ? 'KINDLING THE EMBER'
+    : progress < 0.65 ? 'RAISING THE FALLEN'
+    : progress < 0.85 ? 'SHARPENING STEEL'
+    : progress < 1 ? 'UNSEALING THE GATE'
+    : 'OPENING THE WAY';
   return (
     <div className="ash-screen ash-screen-loading" role="status" aria-live="polite">
-      <GameLogo />
+      <GameLogo delay={0.05} />
       <div className="ash-loading-bar" aria-hidden="true">
         <div className="ash-loading-fill" style={{ width: `${pct}%` }} />
       </div>
       <p className="ash-loading-text">ENTERING THE ASHEN REALM… {pct}%</p>
+      <motion.p className="ash-loading-stage" {...enter(reduce, 0.15, 6)}>
+        {stage}…
+      </motion.p>
     </div>
   );
 }
@@ -50,37 +85,69 @@ export function GameLoading({ progress = 0 }) {
 /* ---------- Error ---------- */
 
 export function GameError({ message, onLeave }) {
+  const reduce = useReducedMotion();
   return (
     <div className="ash-screen" role="alert">
-      <GameLogo />
-      <div className="ash-panel">
+      <GameLogo delay={0.05} />
+      <motion.div className="ash-panel" {...enter(reduce, 0.2)}>
         <h2 className="ash-panel-title">THE REALM FADES</h2>
         <p className="ash-panel-text">
           {message || 'WebGL is unavailable in this browser, and the realm cannot be rendered.'}
         </p>
-        <GameButton primary onClick={onLeave}>LEAVE THE REALM</GameButton>
-      </div>
+        <GameButton primary delay={0.4} onClick={onLeave}>LEAVE THE REALM</GameButton>
+      </motion.div>
     </div>
   );
 }
 
 /* ---------- Title ---------- */
 
+/* Drifting ember field behind the title — fixed config (no Math.random
+   in render) so SSR/HMR never mismatches; sizes in px, timings in s.
+   Hidden entirely by the CSS reduced-motion query. */
+const TITLE_EMBERS = [
+  { left: '7%', size: 5, dur: 12, delay: 0 },
+  { left: '16%', size: 3, dur: 15, delay: 3.5 },
+  { left: '27%', size: 4, dur: 11, delay: 7 },
+  { left: '38%', size: 3, dur: 16, delay: 1.5 },
+  { left: '52%', size: 5, dur: 13, delay: 5 },
+  { left: '63%', size: 3, dur: 17, delay: 9 },
+  { left: '74%', size: 4, dur: 12, delay: 2.5 },
+  { left: '85%', size: 3, dur: 15, delay: 6.5 },
+  { left: '93%', size: 5, dur: 14, delay: 10 },
+];
+
 export function GameTitleScreen({ onStart, onSettings, onControls, onLeave }) {
+  const reduce = useReducedMotion();
   return (
-    <div className="ash-screen">
-      <GameLogo />
-      <div className="ash-menu">
-        <GameButton primary onClick={onStart}>BEGIN THE PILGRIMAGE</GameButton>
-        <GameButton onClick={onSettings}>SETTINGS</GameButton>
-        <GameButton onClick={onControls}>CONTROLS</GameButton>
-        <GameButton onClick={onLeave}>LEAVE THE REALM</GameButton>
+    <div className="ash-screen ash-screen-title">
+      <div className="ash-embers" aria-hidden="true">
+        {TITLE_EMBERS.map((e, i) => (
+          <span
+            key={i}
+            className="ash-ember"
+            style={{
+              left: e.left,
+              width: e.size,
+              height: e.size,
+              animationDuration: `${e.dur}s`,
+              animationDelay: `${e.delay}s`,
+            }}
+          />
+        ))}
       </div>
-      <p className="ash-title-hint">
+      <GameLogo delay={0.1} />
+      <div className="ash-menu">
+        <GameButton primary delay={0.45} onClick={onStart}>BEGIN THE PILGRIMAGE</GameButton>
+        <GameButton delay={0.55} onClick={onSettings}>SETTINGS</GameButton>
+        <GameButton delay={0.65} onClick={onControls}>CONTROLS</GameButton>
+        <GameButton delay={0.75} onClick={onLeave}>LEAVE THE REALM</GameButton>
+      </div>
+      <motion.p className="ash-title-hint" {...enter(reduce, 0.95, 10)}>
         The sky split, and the Entities came.
         <br />
         You are the Tarnished — defeat the fallen. Claim their Great Runes. Become the Lord.
-      </p>
+      </motion.p>
     </div>
   );
 }
@@ -88,18 +155,19 @@ export function GameTitleScreen({ onStart, onSettings, onControls, onLeave }) {
 /* ---------- Pause ---------- */
 
 export function GamePauseMenu({ onResume, onSettings, onControls, onLeave, onRestart }) {
+  const reduce = useReducedMotion();
   return (
     <div className="ash-screen ash-screen-dim">
-      <div className="ash-panel">
+      <motion.div className="ash-panel" {...enter(reduce, 0.05, 18)}>
         <h2 className="ash-panel-title">PAUSED</h2>
         <div className="ash-menu">
-          <GameButton primary onClick={onResume}>RESUME</GameButton>
-          {onRestart && <GameButton onClick={onRestart}>RESTART FROM BONFIRE</GameButton>}
-          <GameButton onClick={onSettings}>SETTINGS</GameButton>
-          <GameButton onClick={onControls}>CONTROLS</GameButton>
-          <GameButton onClick={onLeave}>ABANDON THE REALM</GameButton>
+          <GameButton primary delay={0.18} onClick={onResume}>RESUME</GameButton>
+          {onRestart && <GameButton delay={0.24} onClick={onRestart}>RESTART FROM BONFIRE</GameButton>}
+          <GameButton delay={0.3} onClick={onSettings}>SETTINGS</GameButton>
+          <GameButton delay={0.36} onClick={onControls}>CONTROLS</GameButton>
+          <GameButton delay={0.42} onClick={onLeave}>ABANDON THE REALM</GameButton>
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 }
@@ -107,19 +175,36 @@ export function GamePauseMenu({ onResume, onSettings, onControls, onLeave, onRes
 /* ---------- Bonfire (rest + level up) ---------- */
 
 export function GameBonfireMenu({ info, onLevelUp, onLeave }) {
+  const reduce = useReducedMotion();
   const level = info?.level ?? 1;
   const runes = info?.runes ?? 0;
   const cost = info?.levelCost ?? 0;
   const canLevel = runes >= cost;
 
+  /* Level-up pulse: the controller refreshes `info` after every
+     successful tryLevelUp(), so a rising level is the confirmation
+     (the engine's `levelUp` event is not emitted today). */
+  const [levelBump, setLevelBump] = useState(false);
+  const prevLevelRef = useRef(level);
+  useEffect(() => {
+    if (level > prevLevelRef.current) {
+      setLevelBump(true);
+      const id = setTimeout(() => setLevelBump(false), 1300);
+      prevLevelRef.current = level;
+      return () => clearTimeout(id);
+    }
+    prevLevelRef.current = level;
+    return undefined;
+  }, [level]);
+
   return (
     <div className="ash-screen ash-screen-dim" role="dialog" aria-label="Bonfire — rest and level up">
-      <div className="ash-panel">
+      <motion.div className="ash-panel" {...enter(reduce, 0.05, 18)}>
         <h2 className="ash-panel-title">BONFIRE</h2>
         <p className="ash-bonfire-sub">You rest at the flame. The dead are content — for now.</p>
 
-        <div className="ash-bonfire-stats">
-          <div className="ash-bonfire-row">
+        <motion.div className="ash-bonfire-stats" {...enter(reduce, 0.16, 10)}>
+          <div className={`ash-bonfire-row ${levelBump ? 'ash-bonfire-levelup' : ''}`}>
             <span>Level</span>
             <strong>{level}</strong>
           </div>
@@ -136,15 +221,15 @@ export function GameBonfireMenu({ info, onLevelUp, onLeave }) {
               Next level grants +{info.healthPerLevel} HP, +{info.staminaPerLevel} stamina, +{info.attackPerLevel} attack.
             </p>
           )}
-        </div>
+        </motion.div>
 
         <div className="ash-menu">
-          <GameButton primary onClick={onLevelUp} disabled={!canLevel}>
+          <GameButton primary delay={0.34} onClick={onLevelUp} disabled={!canLevel}>
             {canLevel ? `LEVEL UP — ${cost} RUNES` : `NOT ENOUGH RUNES (${runes} / ${cost})`}
           </GameButton>
-          <GameButton onClick={onLeave}>LEAVE THE FLAME</GameButton>
+          <GameButton delay={0.4} onClick={onLeave}>LEAVE THE FLAME</GameButton>
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 }
@@ -152,13 +237,14 @@ export function GameBonfireMenu({ info, onLevelUp, onLeave }) {
 /* ---------- Settings ---------- */
 
 export function GameSettings({ settings, onChange, onBack }) {
+  const reduce = useReducedMotion();
   const set = (key, value) => onChange({ ...settings, [key]: value });
   return (
     <div className="ash-screen ash-screen-dim">
-      <div className="ash-panel ash-panel-wide">
+      <motion.div className="ash-panel ash-panel-wide" {...enter(reduce, 0.03, 18)}>
         <h2 className="ash-panel-title">SETTINGS</h2>
 
-        <label className="ash-setting">
+        <motion.label className="ash-setting" {...enter(reduce, 0.14, 10)}>
           <span>Master Volume</span>
           <input
             type="range"
@@ -170,7 +256,7 @@ export function GameSettings({ settings, onChange, onBack }) {
             aria-label="Master volume"
           />
           <em>{Math.round(settings.masterVolume * 100)}%</em>
-        </label>
+        </motion.label>
 
         {/* Per-bus mix — every value reaches AudioManager via
             engine.updateSettings → applySettings (see docs/INTEGRATION.md). */}
@@ -180,8 +266,8 @@ export function GameSettings({ settings, onChange, onBack }) {
           ['ambienceVolume', 'Ambience'],
           ['uiVolume', 'Interface'],
           ['reverb', 'Reverb'],
-        ].map(([key, label]) => (
-          <label className="ash-setting" key={key}>
+        ].map(([key, label], i) => (
+          <motion.label className="ash-setting" key={key} {...enter(reduce, 0.19 + i * 0.045, 10)}>
             <span>{label}</span>
             <input
               type="range"
@@ -193,10 +279,10 @@ export function GameSettings({ settings, onChange, onBack }) {
               aria-label={label}
             />
             <em>{Math.round(settings[key] * 100)}%</em>
-          </label>
+          </motion.label>
         ))}
 
-        <label className="ash-setting">
+        <motion.label className="ash-setting" {...enter(reduce, 0.44, 10)}>
           <span>Camera Sensitivity</span>
           <input
             type="range"
@@ -208,9 +294,9 @@ export function GameSettings({ settings, onChange, onBack }) {
             aria-label="Camera sensitivity"
           />
           <em>{settings.sensitivity.toFixed(2)}×</em>
-        </label>
+        </motion.label>
 
-        <label className="ash-setting ash-setting-row">
+        <motion.label className="ash-setting ash-setting-row" {...enter(reduce, 0.49, 10)}>
           <span>Invert Y Axis</span>
           <input
             type="checkbox"
@@ -218,9 +304,9 @@ export function GameSettings({ settings, onChange, onBack }) {
             onChange={(e) => set('invertY', e.target.checked)}
             aria-label="Invert Y axis"
           />
-        </label>
+        </motion.label>
 
-        <div className="ash-setting ash-setting-row">
+        <motion.div className="ash-setting ash-setting-row" {...enter(reduce, 0.54, 10)}>
           <span>Quality</span>
           <div className="ash-segmented" role="radiogroup" aria-label="Quality">
             {['low', 'medium', 'high'].map((q) => (
@@ -236,10 +322,10 @@ export function GameSettings({ settings, onChange, onBack }) {
               </button>
             ))}
           </div>
-        </div>
+        </motion.div>
 
-        <GameButton primary onClick={onBack}>BACK</GameButton>
-      </div>
+        <GameButton primary delay={0.62} onClick={onBack}>BACK</GameButton>
+      </motion.div>
     </div>
   );
 }
@@ -247,6 +333,7 @@ export function GameSettings({ settings, onChange, onBack }) {
 /* ---------- Controls ---------- */
 
 export function GameControls({ onBack }) {
+  const reduce = useReducedMotion();
   const rows = [
     ['W A S D', 'Move / Strafe (when locked-on)'],
     ['Mouse', 'Look around (drag or capture cursor)'],
@@ -270,18 +357,22 @@ export function GameControls({ onBack }) {
   ];
   return (
     <div className="ash-screen ash-screen-dim">
-      <div className="ash-panel ash-panel-wide">
+      <motion.div className="ash-panel ash-panel-wide" {...enter(reduce, 0.03, 18)}>
         <h2 className="ash-panel-title">CONTROLS</h2>
         <div className="ash-controls-list">
-          {rows.map(([key, action]) => (
-            <div key={key} className="ash-control-row">
+          {rows.map(([key, action], i) => (
+            <motion.div
+              key={key}
+              className="ash-control-row"
+              {...enter(reduce, 0.14 + Math.min(i, 12) * 0.035, 8)}
+            >
               <kbd className="ash-key">{key}</kbd>
               <span>{action}</span>
-            </div>
+            </motion.div>
           ))}
         </div>
-        <GameButton primary onClick={onBack}>BACK</GameButton>
-      </div>
+        <GameButton primary delay={0.66} onClick={onBack}>BACK</GameButton>
+      </motion.div>
     </div>
   );
 }
@@ -395,19 +486,51 @@ export function GameTutorialPanel({ text, onClose }) {
 
 /* ---------- Death / Victory (souls-style end screens) ---------- */
 
-export function GameDeathScreen({ onRespawn }) {
+/* Small stat block shared by both end screens — the controller
+   snapshots the last polled HUD/quest state at the moment the
+   `playerDeath` / `victory` event lands. */
+function EndStats({ stats, className }) {
+  if (!stats) return null;
+  return (
+    <dl className={className} role="status">
+      <div>
+        <dt>LEVEL</dt>
+        <dd>{stats.level ?? 1}</dd>
+      </div>
+      <div>
+        <dt>RUNES HELD</dt>
+        <dd>✦ {stats.runes ?? 0}</dd>
+      </div>
+      <div>
+        <dt>GREAT RUNES</dt>
+        <dd>{stats.commits ?? 0}/{stats.total ?? 0}</dd>
+      </div>
+    </dl>
+  );
+}
+
+export function GameDeathScreen({ onRespawn, stats = null }) {
+  const reduce = useReducedMotion();
+  // The YOU DIED type keeps its slow CSS zoom/blur (the signature
+  // moment); the stats and button arrive after it has landed.
   return (
     <div className="ash-screen ash-screen-you-died" role="alert">
       <h1 className="ash-you-died">YOU DIED</h1>
+      {stats && (
+        <motion.div {...enter(reduce, 1.5, 12)}>
+          <EndStats stats={stats} className="ash-death-stats" />
+        </motion.div>
+      )}
       {onRespawn && (
-        <GameButton primary onClick={onRespawn}>RETURN TO THE BONFIRE</GameButton>
+        <GameButton primary delay={1.9} onClick={onRespawn}>RETURN TO THE BONFIRE</GameButton>
       )}
     </div>
   );
 }
 
-export function GameVictoryScreen({ onRestart, onLeave }) {
+export function GameVictoryScreen({ onRestart, onLeave, stats = null }) {
   const [showSecret, setShowSecret] = useState(false);
+  const reduce = useReducedMotion();
 
   useEffect(() => {
     const id = setTimeout(() => setShowSecret(true), 2800);
@@ -416,10 +539,17 @@ export function GameVictoryScreen({ onRestart, onLeave }) {
 
   return (
     <div className="ash-screen ash-screen-victory">
-      <h1 className="ash-victory-title">THE SOVEREIGN IS UNMADE</h1>
-      <p className="ash-victory-text">
+      <motion.h1 className="ash-victory-title" {...enter(reduce, 0.1, 16)}>
+        THE SOVEREIGN IS UNMADE
+      </motion.h1>
+      <motion.p className="ash-victory-text" {...enter(reduce, 0.8, 12)}>
         The four Orbs are ash. The Entities fade. The world breathes free.
-      </p>
+      </motion.p>
+      {stats && (
+        <motion.div {...enter(reduce, 1.4, 10)}>
+          <EndStats stats={stats} className="ash-victory-stats" />
+        </motion.div>
+      )}
       {showSecret && (
         <div className="ash-victory-secret" role="note">
           <p>
@@ -432,8 +562,8 @@ export function GameVictoryScreen({ onRestart, onLeave }) {
         </div>
       )}
       <div className="ash-menu ash-menu-row">
-        {onRestart && <GameButton primary onClick={onRestart}>BEGIN AGAIN</GameButton>}
-        {onLeave && <GameButton onClick={onLeave}>RETURN TO THE PORTFOLIO</GameButton>}
+        {onRestart && <GameButton primary delay={1.0} onClick={onRestart}>BEGIN AGAIN</GameButton>}
+        {onLeave && <GameButton delay={1.15} onClick={onLeave}>RETURN TO THE PORTFOLIO</GameButton>}
       </div>
     </div>
   );

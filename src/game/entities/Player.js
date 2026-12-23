@@ -504,6 +504,8 @@ export class Player {
    * Returns false (evaded), 'parry' (attacker staggered) or true.
    */
   takeDamage(amount, dirX, dirZ, knockback = 0) {
+    dirX = Number.isFinite(dirX) ? dirX : 0;
+    dirZ = Number.isFinite(dirZ) ? dirZ : 0;
     // Level-scaled threat (CONFIG.ai.threat): per-level enemy damage keeps
     // hits meaningful against the player's +24 HP/level growth. Scaled before
     // the guard so blocked chip damage and stamina cost scale too.

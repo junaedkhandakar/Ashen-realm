@@ -155,9 +155,9 @@ export function createMixer(ctx) {
   }
 
   function setPannerPos(p, pos) {
-    const x = pos.x || 0;
-    const y = pos.y || 0;
-    const z = pos.z || 0;
+    const x = Number.isFinite(pos?.x) ? pos.x : 0;
+    const y = Number.isFinite(pos?.y) ? pos.y : 0;
+    const z = Number.isFinite(pos?.z) ? pos.z : 0;
     if (p.positionX) {
       // AudioParam form — smoothed so a moving emitter doesn't zipper
       const t = ctx.currentTime;
@@ -175,12 +175,12 @@ export function createMixer(ctx) {
   function setListener(pos, fwd) {
     const L = ctx.listener;
     const t = ctx.currentTime;
-    const x = pos.x || 0;
-    const y = pos.y || 0;
-    const z = pos.z || 0;
-    const fx = fwd?.x ?? 0;
-    const fy = fwd?.y ?? 0;
-    const fz = fwd?.z ?? -1;
+    const x = Number.isFinite(pos?.x) ? pos.x : 0;
+    const y = Number.isFinite(pos?.y) ? pos.y : 0;
+    const z = Number.isFinite(pos?.z) ? pos.z : 0;
+    const fx = Number.isFinite(fwd?.x) ? fwd.x : 0;
+    const fy = Number.isFinite(fwd?.y) ? fwd.y : 0;
+    const fz = Number.isFinite(fwd?.z) ? fwd.z : -1;
     if (L.positionX) {
       L.positionX.setTargetAtTime(x, t, 0.03);
       L.positionY.setTargetAtTime(y, t, 0.03);

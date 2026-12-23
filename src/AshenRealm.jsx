@@ -63,10 +63,28 @@ const DEFAULT_SETTINGS = {
   quality: 'high',
 };
 
+function clampNum(v, min, max, fallback) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}
+
 function loadSettings() {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (raw) return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    if (raw) {
+      const m = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+      return {
+        ...m,
+        masterVolume: clampNum(m.masterVolume, 0, 1, DEFAULT_SETTINGS.masterVolume),
+        musicVolume: clampNum(m.musicVolume, 0, 1, DEFAULT_SETTINGS.musicVolume),
+        sfxVolume: clampNum(m.sfxVolume, 0, 1, DEFAULT_SETTINGS.sfxVolume),
+        ambienceVolume: clampNum(m.ambienceVolume, 0, 1, DEFAULT_SETTINGS.ambienceVolume),
+        uiVolume: clampNum(m.uiVolume, 0, 1, DEFAULT_SETTINGS.uiVolume),
+        reverb: clampNum(m.reverb, 0, 2, DEFAULT_SETTINGS.reverb),
+        sensitivity: clampNum(m.sensitivity, 0.3, 2.5, DEFAULT_SETTINGS.sensitivity),
+        invertY: Boolean(m.invertY),
+      };
+    }
   } catch (e) { /* corrupted prefs — fall through */ }
   return DEFAULT_SETTINGS;
 }
@@ -185,7 +203,8 @@ const AshenRealm = ({ onLeave }) => {
         toastTimerRef.current = setTimeout(() => setToast(''), 4200);
       } else if (name === 'commitCollected') {
         const { commit, count, total } = data || {};
-        setToast(`✠ [GREAT RUNES ${count}/${total}] ${commit?.name || 'Great Rune'} — ${commit?.perk || ''}`);
+        const tag = commit?.id?.startsWith('shard_') ? 'FLASK SHARD' : 'GREAT RUNES';
+        setToast(`✠ [${tag} ${count}/${total}] ${commit?.name || 'Great Rune'} — ${commit?.perk || ''}`);
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToast(''), 4500);
       } else if (name === 'gateUnsealed') {
@@ -205,10 +224,8 @@ const AshenRealm = ({ onLeave }) => {
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToast(''), 5000);
       } else if (name === 'bossIntro') {
-        // Boss 3 crossing its trigger radius — cinematic name card. The
-        // event carries no data, so read the name off the sanctioned
-        // boss snapshot (the Sovereign is engaged by the time this fires).
-        const b = engineRef.current?.getBossState?.();
+        // Boss 3 crossing its trigger radius — cinematic name card.
+        const b = data?.name ? data : engineRef.current?.getBossState?.();
         setBossCard({ id: Date.now(), name: b?.name || 'THE HOLLOW SOVEREIGN' });
         if (bossCardTimerRef.current) clearTimeout(bossCardTimerRef.current);
         bossCardTimerRef.current = setTimeout(() => setBossCard(null), 4300);

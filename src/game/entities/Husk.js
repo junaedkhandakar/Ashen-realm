@@ -320,16 +320,18 @@ export class Husk {
    */
   takeDamage(amount, dirX, dirZ, knockback = 0) {
     if (this.dead) return false;
+    const kx = Number.isFinite(dirX) ? dirX : 0;
+    const kz = Number.isFinite(dirZ) ? dirZ : 0;
 
     // Backstab test: where is the attacker relative to our facing?
     const fwX = Math.sin(this.facing);
     const fwZ = Math.cos(this.facing);
-    const behind = (-dirX * fwX + -dirZ * fwZ) < -0.2;
+    const behind = (-kx * fwX + -kz * fwZ) < -0.2;
     const dmg = behind ? amount * 1.6 : amount;
 
     this.health -= dmg;
     this.flashT = 0.12;
-    this.knockbackDir = { x: dirX, z: dirZ };
+    this.knockbackDir = { x: kx, z: kz };
     this.knockbackPower = knockback * (this.isMiniBoss ? 0.2 : this.cfg.knockbackResist);
 
     if (this.health <= 0) {
@@ -401,10 +403,13 @@ export class Husk {
       const r = b.update(dt, player, this.colliders);
       if (r === 'hit') {
         const d = b.dir();
+        const p = b.pos?.() ?? player.position;
         player.takeDamage(this.cfg.boltDamage ?? 16, d.x, d.z, 2.2);
+        this.hooks.onBoltImpact?.(p);
         b.dispose();
         this._bolts.splice(i, 1);
       } else if (r === 'dead') {
+        this.hooks.onBoltImpact?.(b.pos?.() ?? this.position);
         b.dispose();
         this._bolts.splice(i, 1);
       }

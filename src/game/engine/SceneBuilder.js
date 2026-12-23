@@ -1407,15 +1407,16 @@ export function buildWorld(engine) {
     // Guardian-tinted additive halo + ember spill (shared per arena).
     const arenaHaloMat = unlitMat(scene, {
       name: 'arenaHalo',
-      emissiveTexture: fireGlowTex, emissive: hex, emissiveI: 1.15,
+      emissiveTexture: fireGlowTex, emissive: hex, emissiveI: 0.6,
+      alpha: 0.55,
     });
     arenaHaloMat.alphaMode = Engine.ALPHA_ADD;
     arenaHaloMat.disableDepthWrite = true;
     arenaHaloMat.fogEnabled = false;   // firelight burns THROUGH the mist
     const arenaEmberMat = unlitMat(scene, {
       name: 'arenaEmber',
-      emissiveTexture: fireGlowTex, emissive: hex, emissiveI: 0.85,
-      alpha: 0.5,
+      emissiveTexture: fireGlowTex, emissive: hex, emissiveI: 0.45,
+      alpha: 0.32,
     });
     arenaEmberMat.alphaMode = Engine.ALPHA_ADD;
     arenaEmberMat.disableDepthWrite = true;
@@ -1574,14 +1575,15 @@ export function buildWorld(engine) {
   const brazierFireMat = unlitMat(scene, {
     name: 'brazierFire',
     color: FIRE_ORANGE,
-    emissive: 0xffa24d, emissiveI: 1.35,
+    emissive: 0xffa24d, emissiveI: 1.05,
     transparent: true, opacity: 0.95,
   });
   // Additive halo sprite shared by every fire: a soft glow blob that gives
   // the flame-only stretch real luminance without spending a light slot.
   const brazierHaloMat = unlitMat(scene, {
     name: 'brazierHalo',
-    emissiveTexture: fireGlowTex, emissive: 0xff9440, emissiveI: 1.15,
+    emissiveTexture: fireGlowTex, emissive: 0xff9440, emissiveI: 0.55,
+    alpha: 0.55,
   });
   brazierHaloMat.alphaMode = Engine.ALPHA_ADD;
   brazierHaloMat.disableDepthWrite = true;
@@ -1589,8 +1591,8 @@ export function buildWorld(engine) {
   // Warm ember spill on the stone beneath each bowl (static, frozen).
   const brazierEmberMat = unlitMat(scene, {
     name: 'brazierEmber',
-    emissiveTexture: fireGlowTex, emissive: 0xff7a26, emissiveI: 0.9,
-    alpha: 0.5,
+    emissiveTexture: fireGlowTex, emissive: 0xff7a26, emissiveI: 0.45,
+    alpha: 0.32,
   });
   brazierEmberMat.alphaMode = Engine.ALPHA_ADD;
   brazierEmberMat.disableDepthWrite = true;

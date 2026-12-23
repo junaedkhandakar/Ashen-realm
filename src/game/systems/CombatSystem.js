@@ -106,7 +106,7 @@ export class CombatSystem {
    *
    * @param {Object} attacker - { position, facing, radius }
    * @param {Object} def - { range, arc }
-   * @returns {Array<{target, dist, dx, dz}>} sorted by dist ascending
+   * @returns {Array<{target, dist, dx, dz, dirX, dirZ}>} sorted by dist ascending
    */
   candidatesInCone(attacker, def) {
     const fx = Math.sin(attacker.facing);
@@ -129,7 +129,15 @@ export class CombatSystem {
         if (Math.acos(cosAngle) > def.arc) continue;
       }
 
-      out.push({ target, dist, dx, dz });
+      const invDist = dist > 1e-4 ? 1 / dist : 1;
+      out.push({
+        target,
+        dist,
+        dx,
+        dz,
+        dirX: dx * invDist,
+        dirZ: dz * invDist,
+      });
     }
 
     out.sort((a, b) => a.dist - b.dist);

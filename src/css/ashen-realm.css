@@ -1197,8 +1197,13 @@
 .ash-playing-hint p {
   font-family: var(--ash-font-body);
   font-size: 0.78rem;
-  letter-spacing: 0.32em;
-  color: rgba(168, 192, 255, 0.55);
+  letter-spacing: 0.28em;
+  color: rgba(226, 234, 255, 0.92);
+  background: rgba(10, 12, 20, 0.72);
+  border: 1px solid rgba(168, 192, 255, 0.24);
+  border-radius: 4px;
+  padding: 6px 14px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
   margin: 0;
 }
 

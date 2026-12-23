@@ -162,6 +162,11 @@ export function spawnBolt(scene, opts = {}) {
       return { x: state.vx / l, z: state.vz / l };
     },
 
+    /** Current world position (for spatial impact SFX/VFX). */
+    pos() {
+      return { x: state.x, y: state.y, z: state.z };
+    },
+
     dispose() {
       state.dead = true;
       halo.parent = null; // child first, then parent — both dispose their geometry

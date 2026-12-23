@@ -1253,6 +1253,10 @@ export class AshenEngine {
         // ==== AUDIO/VFX WIRING ==== hexer bolt release: violet flare so the
         // cast reads at pack distance (ashen-ai `onCast` was a silent no-op).
         hooks.onCast = () => this.vfx?.spawnCastFlash(husk.position);
+        hooks.onBoltImpact = (pos) => {
+          this.audio.boltImpact?.({ pos });
+          this.vfx?.spawnImpact(pos, false);
+        };
       }
       husk._guardianId = s.guardian || null;   // persistent-slay bookkeeping
       return husk;
@@ -1466,7 +1470,7 @@ export class AshenEngine {
             this.boss.started = true; // unlocks the Sovereign's engage/chase
             this.boss.startIntro();
             this.quest?.lockSanctumBehindPlayer();
-            this.hooks.onEvent?.('bossIntro');
+            this.hooks.onEvent?.('bossIntro', { name: this.boss?.name || 'THE HOLLOW SOVEREIGN' });
           }
         }
       }

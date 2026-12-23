@@ -145,13 +145,25 @@ export class VfxSystem {
     const arcAngle = isSpin ? Math.PI * 2 : (isPlayer ? (isHeavy ? 1.5 : 1.7) : 2.0);
     const duration = isSpin ? 0.35 : (isHeavy ? 0.28 : 0.2);
 
-    // RingGeometry → CreateDisc wedge (`arc` is the fraction of a full circle).
-    // Three's ring arc was centred on +X; Babylon's disc arc starts AT +X and
-    // sweeps CCW, so the -arcAngle/2 term below recentres it identically.
-    const mesh = MeshBuilder.CreateDisc('slashArc', {
-      radius,
-      tessellation: isSpin ? 36 : 24,
-      arc: arcAngle / (Math.PI * 2),
+    // Hollow tapered crescent blade arc in the XY plane (sweeps [0, arcAngle]
+    // from +X CCW so the existing -arcAngle/2 rotation centers it identically).
+    const steps = isSpin ? 36 : 24;
+    const innerPts = [];
+    const outerPts = [];
+    for (let i = 0; i <= steps; i += 1) {
+      const u = i / steps;
+      const a = u * arcAngle;
+      const c = Math.cos(a);
+      const s = Math.sin(a);
+      // Taper thickness at both tips (unless full 360° spin)
+      const belly = isSpin ? 1 : Math.sin(u * Math.PI);
+      const rIn = radius * (0.9 - 0.34 * belly);
+      innerPts.push(new Vector3(c * rIn, s * rIn, 0));
+      outerPts.push(new Vector3(c * radius, s * radius, 0));
+    }
+    const mesh = MeshBuilder.CreateRibbon('slashArc', {
+      pathArray: [innerPts, outerPts],
+      sideOrientation: Mesh.DOUBLESIDE,
     }, this.scene);
     const mat = (isPlayer
       ? this.matPlayerSlash

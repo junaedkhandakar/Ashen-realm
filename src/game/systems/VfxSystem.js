@@ -5,6 +5,7 @@
    ============================================================ */
 
 import {
+  Mesh,
   MeshBuilder,
   ParticleSystem,
   TransformNode,
@@ -12,6 +13,14 @@ import {
 } from '@babylonjs/core';
 import { unlitMat, canvasTexture, color4FromHex, Engine } from '../core/babylonKit.js';
 import { CONFIG } from '../config.js';
+
+/** Gravity default for pooled bursts (shared instance — never allocated
+ *  per burst; _burst() re-points every system back to it). */
+const DEFAULT_GRAVITY = new Vector3(0, -2.5, 0);
+
+/** Death-dissolve motes leave the corpse already rising, so they only get
+ *  a light downward pull to arc them over — also a shared instance. */
+const ASH_GRAVITY = new Vector3(0, -0.6, 0);
 
 /** Tiny soft radial dot used as the particle sprite (procedural only). */
 function makeDotTexture(name) {
@@ -47,6 +56,8 @@ export class VfxSystem {
     this.matBossSlash = mkArcMat(scene, 0xff6a28, 0.85);
     this.matBossSlashP2 = mkArcMat(scene, 0xff2828, 0.9);
     this.matShockwave = mkArcMat(scene, 0xff9944, 0.8);
+    this.matImpact = mkArcMat(scene, 0xfff2d8, 1.0);   // white-hot contact flash
+    this.matCast = mkArcMat(scene, 0xb14cff, 0.9);     // violet hexer cast flare
 
     // 3D Lock-On Reticle (souls-style amber dot — CONFIG.lockOn.reticleColor)
     this.reticleGroup = new TransformNode('lockOnReticle', scene);
@@ -74,6 +85,12 @@ export class VfxSystem {
     // Reused via start()/stop() like the old per-burst Points objects.
     this._psSparks = this._makeParticleSystem('vfx_sparks', 96);
     this._psDust = this._makeParticleSystem('vfx_dust', 64);
+    // Dedicated pools for the two busiest combat beats: hit sparks share a
+    // frame with parry shield-sparks (a reset would kill the other burst
+    // mid-flight), and death-dissolve motes share a frame with roll dust.
+    this._psImpact = this._makeParticleSystem('vfx_impact', 96);
+    this._psAsh = this._makeParticleSystem('vfx_ash', 128);
+    this._psCast = this._makeParticleSystem('vfx_cast', 48);
   }
 
   /** Base ParticleSystem (§8): procedural dot sprite, additive, gravity-ready. */
@@ -88,14 +105,17 @@ export class VfxSystem {
     return ps;
   }
 
-  /** Restart a pooled system with per-burst settings and a fade-out. */
+  /** Restart a pooled system with per-burst settings and a fade-out.
+   *  `gravity` re-points the system every burst (shared constants — the
+   *  default keeps the old dust pull, ASH_GRAVITY lifts death motes). */
   _burst(ps, opts) {
     const {
       emitter, direction1, direction2, color, alpha, size, life, count,
-      emitMin, emitMax,
+      emitMin, emitMax, gravity,
     } = opts;
     ps.reset();
     ps.emitter = emitter;
+    ps.gravity = gravity ?? DEFAULT_GRAVITY;
     // Emit boxes are relative to the emitter (the emitter is the box centre).
     ps.minEmitBox = emitMin ?? new Vector3(0, 0, 0);
     ps.maxEmitBox = emitMax ?? new Vector3(0, 0, 0);
@@ -238,6 +258,117 @@ export class VfxSystem {
     });
   }
 
+  /* ---- Contact beats --------------------------------------------------
+     spawnImpact / spawnDeathAsh / spawnCastFlash are called from Engine's
+     combat hooks (Player.onHitEnemy, husk/boss onDeath, hexer onCast).
+     Each = one billboarded flash disc (cloned material, disposed with the
+     mesh) + one burst on a DEDICATED pooled system, so simultaneous beats
+     (parry sparks + hit sparks, roll dust + death ash) never reset each
+     other mid-flight. All bookkeeping rides activeVfx → update()/clearAll(). */
+
+  /** Blade-meets-armour flash at the swing point. `heavy` = crit/heavy
+   *  landing: bigger pop, wider spark cone, slightly longer spark life. */
+  spawnImpact(pos, heavy = false) {
+    const dur = heavy ? 0.24 : 0.16;
+    const mesh = MeshBuilder.CreateDisc('impactFlash', {
+      radius: 0.5, tessellation: 16,
+    }, this.scene);
+    const mat = this.matImpact.clone();
+    mesh.material = mat;
+    mesh.billboardMode = Mesh.BILLBOARDMODE_ALL; // always square to camera
+    mesh.position.set(pos.x, pos.y, pos.z);
+    this.activeVfx.push({
+      mesh, mat, t: 0, duration: dur, type: 'flash',
+      initialScale: heavy ? 1.2 : 0.8,
+      targetScale: heavy ? 3.4 : 2.2,
+      peakAlpha: 1.0,
+    });
+
+    const life = heavy ? 0.42 : 0.3;
+    const speed = heavy ? 4.6 : 3.0;
+    this._burst(this._psImpact, {
+      emitter: new Vector3(pos.x, pos.y, pos.z),
+      direction1: new Vector3(-speed, -0.4, -speed),
+      direction2: new Vector3(speed, speed * 1.4, speed),
+      color: heavy ? 0xfff2d8 : 0xffd9a0,
+      alpha: 1.0,
+      size: heavy ? 0.17 : 0.12,
+      life,
+      count: heavy ? 30 : 16,
+    });
+    this.activeVfx.push({ ps: this._psImpact, t: 0, duration: life, type: 'dust' });
+  }
+
+  /** Death dissolve: pale motes lift off the corpse and drift up while a
+   *  soft flash marks where it stood (souls-style ash return). Engine may
+   *  pass a missing position on edge-case deaths — no-op then. */
+  spawnDeathAsh(pos) {
+    if (!pos) return;
+
+    const life = 1.15;
+    this._burst(this._psAsh, {
+      emitter: new Vector3(pos.x, pos.y, pos.z),
+      // Emit box hugs the body: wide enough for a boss silhouette, low
+      // enough that motes read as leaving the corpse, not the sky.
+      emitMin: new Vector3(-0.45, 0.1, -0.45),
+      emitMax: new Vector3(0.45, 1.9, 0.45),
+      direction1: new Vector3(-0.5, 1.0, -0.5),
+      direction2: new Vector3(0.5, 2.6, 0.5),
+      gravity: ASH_GRAVITY,      // gentle arc up, never rains back down
+      color: 0xc9c2b8,           // bone-grey ash with a warm bias
+      alpha: 0.85,
+      size: 0.16,
+      life,
+      count: 46,
+    });
+    this.activeVfx.push({ ps: this._psAsh, t: 0, duration: life, type: 'dust' });
+
+    // Dissolve pop at chest height — quick, low-alpha, never a white-out.
+    const mesh = MeshBuilder.CreateDisc('deathFlash', {
+      radius: 0.5, tessellation: 16,
+    }, this.scene);
+    const mat = this.matImpact.clone();
+    mesh.material = mat;
+    mesh.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    mesh.position.set(pos.x, pos.y + 1.1, pos.z);
+    this.activeVfx.push({
+      mesh, mat, t: 0, duration: 0.35, type: 'flash',
+      initialScale: 0.6, targetScale: 2.6, peakAlpha: 0.6,
+    });
+  }
+
+  /** Hexer bolt release (docs/INTEGRATION.md → ashen-ai onCast hand-off):
+   *  violet flare at the caster's chest + a small spark lift, so the cast
+   *  reads even at pack distance where the bolt itself is tiny. */
+  spawnCastFlash(pos) {
+    if (!pos) return;
+
+    const mesh = MeshBuilder.CreateDisc('castFlash', {
+      radius: 0.5, tessellation: 16,
+    }, this.scene);
+    const mat = this.matCast.clone();
+    mesh.material = mat;
+    mesh.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    mesh.position.set(pos.x, pos.y + 1.35, pos.z);
+    this.activeVfx.push({
+      mesh, mat, t: 0, duration: 0.3, type: 'flash',
+      initialScale: 0.4, targetScale: 1.9, peakAlpha: 0.9,
+    });
+
+    const life = 0.5;
+    this._burst(this._psCast, {
+      emitter: new Vector3(pos.x, pos.y + 1.3, pos.z),
+      direction1: new Vector3(-0.7, 0.4, -0.7),
+      direction2: new Vector3(0.7, 2.2, 0.7),
+      color: 0xb14cff,
+      alpha: 0.95,
+      size: 0.13,
+      life,
+      count: 14,
+    });
+    this.activeVfx.push({ ps: this._psCast, t: 0, duration: life, type: 'dust' });
+  }
+
   setLockOnTarget(target) {
     if (!target) {
       this.reticleGroup.setEnabled(false);
@@ -273,6 +404,14 @@ export class VfxSystem {
         const scale = fx.initialScale + (fx.targetScale - fx.initialScale) * Math.sqrt(p);
         fx.mesh.scaling.set(scale, scale, 1);
         fx.mat.alpha = Math.max(0, (1 - p) * 0.8);
+      } else if (fx.type === 'flash') {
+        // Billboarded contact/cast/death pop: ease-out scale so it snaps
+        // open then settles, alpha falls off faster than linear (quadratic
+        // read: bright first frame, gone before it can smear).
+        const e = 1 - (1 - p) * (1 - p);
+        const scale = fx.initialScale + (fx.targetScale - fx.initialScale) * e;
+        fx.mesh.scaling.set(scale, scale, scale);
+        fx.mat.alpha = fx.peakAlpha * (1 - p) * (1 - p);
       } else if (fx.type === 'dust') {
         // Particles are simulated (and faded) by Babylon now — only the
         // lifetime bookkeeping stays here.
@@ -305,11 +444,16 @@ export class VfxSystem {
     this.clearAll();
     this._psSparks.dispose();
     this._psDust.dispose();
+    this._psImpact.dispose();
+    this._psAsh.dispose();
+    this._psCast.dispose();
     // Shared arc materials (the per-burst clones died with their meshes).
     this.matPlayerSlash.dispose();
     this.matBossSlash.dispose();
     this.matBossSlashP2.dispose();
     this.matShockwave.dispose();
+    this.matImpact.dispose();
+    this.matCast.dispose();
     this.reticleGroup.getChildMeshes().forEach((m) => m.dispose(false, true));
     this.reticleGroup.dispose();
   }

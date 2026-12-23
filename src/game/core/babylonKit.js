@@ -25,6 +25,7 @@ import {
   Texture,
   Color3,
   Color4,
+  FresnelParameters,
   Matrix,
   Quaternion,
   Vector3,
@@ -230,6 +231,54 @@ export function setEmissive(mat, hex, intensity = 1) {
 /** Read back the hex written by setEmissive (0 if none). */
 export function getEmissiveHex(mat) {
   return mat._emHex ?? color3ToHex(mat.emissiveColor || new Color3(0, 0, 0));
+}
+
+/**
+ * Attach an equirectangular reflection map to a StandardMaterial with a
+ * Fresnel edge falloff — the cheap stand-in for a real IBL probe.
+ *
+ * The default.fragment shader computes (see Shaders/default.fragment.js):
+ *     f   = clamp(pow(bias + |dot(view, normal)|, power))
+ *     rgb = texel * (leftColor·(1 - f) + f·rightColor)
+ * so f → 1 head-on and f → 0 at grazing angles. In other words:
+ *     • head-on   you see `rightColor` (kept DIM — a surface facing the
+ *                 camera reflects only a little of the sky),
+ *     • grazing   you see `leftColor`  (kept BRIGHT — the classic edge
+ *                 sheen that makes wet stone read as wet).
+ * `bias` is uploaded as rightColor.a and `power` as leftColor.a
+ * (see StandardMaterial.bind → updateColor4("reflection…Color", …)).
+ *
+ * @param {StandardMaterial} mat
+ * @param {object} opts
+ *   texture  equirect DynamicTexture (graphics/envSky)
+ *   tint     base reflection colour
+ *   facing   head-on strength 0..1 (rightColor)
+ *   grazing  grazing strength 0..1 (leftColor)
+ *   bias     fresnel floor — raises the whole curve
+ *   power    fresnel steepness — higher = tighter to the silhouette
+ */
+export function applyEnvReflection(mat, opts = {}) {
+  const {
+    texture,
+    tint = 0xdce8ff,
+    facing = 0.18,
+    grazing = 0.9,
+    bias = 0.22,
+    power = 3.2,
+  } = opts;
+  if (!mat || !texture) return mat;
+  mat.reflectionTexture = texture;
+  // Equirectangular uses the true reflect() direction; the FIXED variant
+  // samples by raw vertex direction and ignores the normal entirely.
+  mat.reflectionTexture.coordinatesMode = Texture.EQUIRECTANGULAR_MODE;
+  const c = hexToColor3(tint);
+  mat.reflectionFresnelParameters = new FresnelParameters({
+    leftColor: c.scale(grazing),
+    rightColor: c.scale(facing),
+    bias,
+    power,
+  });
+  return mat;
 }
 
 const _IM = Matrix.Identity();

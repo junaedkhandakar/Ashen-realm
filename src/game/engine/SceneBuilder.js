@@ -6,12 +6,14 @@
 
 import {
   Scene, Mesh, TransformNode, Vector3, Color3, Color4, VertexData, Matrix, Quaternion,
-  MeshBuilder, HemisphericLight, DirectionalLight, PointLight,
+  MeshBuilder, HemisphericLight, DirectionalLight, PointLight, Engine,
 } from '@babylonjs/core';
 import {
   standardMat, unlitMat, canvasTexture, hexToColor3, color3ToHex, setEmissive,
   meshFromArrays, instanceField, instanceMatrixAt, randRange, hslColor3,
+  applyEnvReflection, glowDotTexture,
 } from '../core/babylonKit.js';
+import { createEnvReflectionTexture } from '../graphics/envSky.js';
 import { CONFIG } from '../config.js';
 import { terrainHeight } from '../systems/terrain.js';
 
@@ -116,6 +118,91 @@ const FIRE_ORANGE = 0xff6a1a;   // deep ember orange (was pumpkin orange)
 
 function rand(min, max) {
   return min + Math.random() * (max - min);
+}
+
+/* ---- Spec-gloss maps (wet-stone sheen, 100% canvas) --------------------
+   StandardMaterial has no PBR roughness, but it does read a
+   `specularTexture` as:
+       specularColor = tex.rgb          (RGB REPLACES the material colour)
+       glossiness    = specularPower * tex.a   (when
+                       useGlossinessFromSpecularMapAlpha is on)
+   so the canvas paints the material's own specular level as RGB and the
+   RELATIVE gloss as alpha: 0.34 base = broad damp sheen (power×0.34),
+   damp patches/streaks raise alpha → tight wet highlights that slide over
+   the flagstones as the camera moves. gammaSpace = false — this is data,
+   not colour (never gamma-decode it). */
+function makeGlossMap(spec, opts = {}) {
+  const {
+    baseAlpha = 0.34, patches = 34, streaks = 24, speckle = 1400,
+    name = 'gloss', tintR = 0.92, tintG = 0.97, tintB = 1.12,
+  } = opts;
+  const s = 512;
+  const c = document.createElement('canvas');
+  c.width = s;
+  c.height = s;
+  const ctx = c.getContext('2d');
+  // v scales the material's specular level; b runs cool (moonlit stone).
+  const tint = (v, a) => `rgba(${Math.min(255, Math.round(spec * 255 * tintR * v))},`
+    + `${Math.min(255, Math.round(spec * 255 * tintG * v))},`
+    + `${Math.min(255, Math.round(spec * 255 * tintB * v))},${a})`;
+
+  // Dry baseline — one broad, soft highlight over the whole surface.
+  ctx.fillStyle = tint(1, baseAlpha);
+  ctx.fillRect(0, 0, s, s);
+
+  // Damp patches: water film = brighter specular AND markedly glossier.
+  for (let i = 0; i < patches; i += 1) {
+    const x = rand(0, s);
+    const y = rand(0, s);
+    const r = rand(26, 96);
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, tint(rand(1.5, 2.2), rand(0.16, 0.4)));
+    g.addColorStop(1, tint(1.8, 0));
+    ctx.fillStyle = g;
+    ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+
+  // Runoff streaks down the faces — the tight glossy lines that read as
+  // "it rained here recently".
+  for (let i = 0; i < streaks; i += 1) {
+    const x = rand(0, s);
+    const y = rand(0, s * 0.72);
+    const h = rand(40, 170);
+    const w = rand(2, 6);
+    const g = ctx.createLinearGradient(x, y, x, y + h);
+    g.addColorStop(0, tint(2.4, 0.38));
+    g.addColorStop(1, tint(2.4, 0));
+    ctx.fillStyle = g;
+    ctx.fillRect(x, y, w, h);
+  }
+
+  // Micro-facet speckle — tiny glints that shimmer as the camera strafes.
+  for (let i = 0; i < speckle; i += 1) {
+    ctx.fillStyle = tint(rand(1.4, 3), rand(0.05, 0.2));
+    ctx.fillRect(rand(0, s), rand(0, s), 1, 1);
+  }
+
+  const tex = canvasTexture(c, { alpha: true });
+  tex.name = name;
+  tex.gammaSpace = false;   // data map — never gamma-decode
+  return tex;
+}
+
+/** Wire a gloss map + Fresnel sky reflection onto one StandardMaterial.
+ *  `spec` mirrors what standardMat() computed from roughness/metalness so
+ *  the map's RGB keeps the material's intended specular brightness (the
+ *  map REPLACES specularColor, it does not multiply it). */
+function wetStone(mat, envTex, spec, opts = {}) {
+  const { power = 48, glossOpts = {}, refl = {}, uv = null } = opts;
+  const gloss = makeGlossMap(spec, { name: 'gloss', ...glossOpts });
+  // The gloss map tiles at ITS OWN scale — match the material's diffuse
+  // wrap so wet patches line up with the stone they belong to.
+  if (uv) { gloss.uScale = uv[0]; gloss.vScale = uv[1]; }
+  mat.specularTexture = gloss;
+  mat.useGlossinessFromSpecularMapAlpha = true;
+  mat.specularPower = power;
+  applyEnvReflection(mat, { texture: envTex, ...refl });
+  return mat;
 }
 
 /* ---- Low-poly prop geometry helpers (shared parts, no external deps) ---- */
@@ -948,6 +1035,41 @@ export function buildWorld(engine) {
   const matDebris = standardMat(scene, { color: 0x39404f, roughness: 0.55, metalness: 0.5 });
   const matBone = standardMat(scene, { color: 0x767a80, roughness: 0.9 });
 
+  /* ---- Wet-stone pass: equirect sky reflection + spec-gloss maps ----
+     One procedural night-sky panorama (graphics/envSky.js) is shared by
+     every reflective material — wet flagstones, masonry, puddles and dark
+     monoliths pick up the moonlit sky with a Fresnel edge sheen: the cheap
+     stand-in for a real IBL probe (no HDR file in the project budget).
+     Each material also gets its OWN gloss canvas tiled at the diffuse's
+     UV wrap, and `spec` mirrors standardMat's roughness/metalness math
+     because the map's RGB REPLACES specularColor. */
+  const envTex = createEnvReflectionTexture('envSkyReflection');
+  wetStone(matStone, envTex, 0.162, {
+    uv: [4, 2],   // matches stoneTex wrap (large walls)
+    refl: { facing: 0.15, grazing: 0.8, tint: 0xbcd0f5, bias: 0.24, power: 3.4 },
+  });
+  wetStone(matStonePillar, envTex, 0.162, {
+    uv: [1.5, 2.5],   // matches stonePillarTex wrap
+    refl: { facing: 0.16, grazing: 0.85, tint: 0xbcd0f5 },
+  });
+  wetStone(matStoneDark, envTex, 0.12, {
+    glossOpts: { baseAlpha: 0.3, patches: 24, streaks: 16 },
+    // dark monoliths read their shape from the edge sheen alone
+    refl: { facing: 0.2, grazing: 0.9, tint: 0xaebfe8 },
+  });
+  wetStone(matFloor, envTex, 0.19, {
+    power: 56,
+    uv: [4, 4],   // matches flagstoneTex wrap (plaza + courtyard)
+    // the courtyard is the dampest ground in the level — more wet patches
+    glossOpts: { baseAlpha: 0.38, patches: 44, streaks: 30 },
+    refl: { facing: 0.13, grazing: 0.75, tint: 0xc4d4f7, bias: 0.2, power: 3.6 },
+  });
+  wetStone(matDebris, envTex, 0.465, {
+    power: 84,   // half-metal blades/racks — tight, bright glints
+    glossOpts: { baseAlpha: 0.5, patches: 20, streaks: 8, speckle: 2200 },
+    refl: { facing: 0.3, grazing: 1.0, tint: 0xd6e2ff },
+  });
+
   /* ---- Vast Ground: real relief terrain (heightfield mesh) ---- */
   const ground = MeshBuilder.CreateGround(
     'ground',
@@ -1188,6 +1310,11 @@ export function buildWorld(engine) {
   const arenaFires = [];        // brazier flames/lights animated in updateAmbience
   const arenaStandards = [];    // war-standard banners swayed in updateAmbience
 
+  /* Soft radial glow sprite shared by every fire halo / ember disc in the
+     world (road braziers + arena braziers). Procedural, uploaded once. */
+  const fireGlowTex = glowDotTexture(64);
+  fireGlowTex.name = 'fireGlow';
+
   // Shared arena prop geometry — one upload for all four arenas instead of
   // rebuilding the same cylinders/cones per brazier and per debris chip.
   const arenaPostGeo = cyl(0.34, 0.5, 1.6, 8);
@@ -1272,8 +1399,28 @@ export function buildWorld(engine) {
     const litCorners = CONFIG.world.arenaBrazierLights;
     const arenaBlockers = [];
     const arenaFlameMat = unlitMat(scene, {
-      color: hex, transparent: true, opacity: 0.92,
+      name: 'arenaFlame',
+      color: hex,
+      emissive: hex, emissiveI: 1.3,   // >1 → blooms + feeds the GlowLayer
+      transparent: true, opacity: 0.92,
     });
+    // Guardian-tinted additive halo + ember spill (shared per arena).
+    const arenaHaloMat = unlitMat(scene, {
+      name: 'arenaHalo',
+      emissiveTexture: fireGlowTex, emissive: hex, emissiveI: 1.15,
+    });
+    arenaHaloMat.alphaMode = Engine.ALPHA_ADD;
+    arenaHaloMat.disableDepthWrite = true;
+    arenaHaloMat.fogEnabled = false;   // firelight burns THROUGH the mist
+    const arenaEmberMat = unlitMat(scene, {
+      name: 'arenaEmber',
+      emissiveTexture: fireGlowTex, emissive: hex, emissiveI: 0.85,
+      alpha: 0.5,
+    });
+    arenaEmberMat.alphaMode = Engine.ALPHA_ADD;
+    arenaEmberMat.disableDepthWrite = true;
+    arenaEmberMat.fogEnabled = false;
+
     [45, 135, 225, 315].forEach((deg, bi) => {
       const a = (deg * Math.PI) / 180;
       const bx = cx + Math.cos(a) * brazierR;
@@ -1290,6 +1437,18 @@ export function buildWorld(engine) {
       const flame = mkMesh(arenaFlameGeo, arenaFlameMat);
       flame.position.set(bx, 2.3, bz);
 
+      // Glow blob (billboarded, scale-flickered in updateAmbience) + a flat
+      // ember disc pooling warm light on the flagstones.
+      const halo = mkMesh(disc(1.3), arenaHaloMat);
+      halo.position.set(bx, 2.45, bz);
+      halo.billboardMode = Mesh.BILLBOARDMODE_ALL;
+      halo.isPickable = false;
+
+      const ember = mkMesh(disc(1.7), arenaEmberMat);
+      ember.position.set(bx, 0.08, bz);
+      ember.rotation.x = Math.PI / 2;
+      ember.isPickable = false;
+
       const lit = ((bi - arenaIndex) % 4 + 4) % 4 < litCorners;
       if (lit) {
         const light = new PointLight('brazier', Vector3.Zero(), scene);
@@ -1297,9 +1456,11 @@ export function buildWorld(engine) {
     light.intensity = 1.7;
     light.range = 14;
         light.position.set(bx, 2.7, bz);
-        arenaFires.push({ flame, light, baseIntensity: 1.7 });   // matches light.intensity set above
+        arenaFires.push({ flame, halo, light, baseIntensity: 1.7 });   // matches light.intensity set above
       } else {
-        arenaFires.push({ flame, light: null, baseIntensity: 0 });
+        // Flame-only corners still get their halo + ember glow — that is
+        // what makes them read as fire instead of a dark prop.
+        arenaFires.push({ flame, halo, light: null, baseIntensity: 0 });
       }
     });
 
@@ -1408,7 +1569,32 @@ export function buildWorld(engine) {
   ];
 
   const brazierMat = standardMat(scene, { color: 0x242a36, roughness: 0.85 });
-  const brazierFireMat = unlitMat(scene, { color: FIRE_ORANGE, transparent: true, opacity: 0.95 });
+  // Hotter than the base orange (emissive > 1 blooms through the threshold
+  // and feeds the GlowLayer) — the flames were reading as flat props.
+  const brazierFireMat = unlitMat(scene, {
+    name: 'brazierFire',
+    color: FIRE_ORANGE,
+    emissive: 0xffa24d, emissiveI: 1.35,
+    transparent: true, opacity: 0.95,
+  });
+  // Additive halo sprite shared by every fire: a soft glow blob that gives
+  // the flame-only stretch real luminance without spending a light slot.
+  const brazierHaloMat = unlitMat(scene, {
+    name: 'brazierHalo',
+    emissiveTexture: fireGlowTex, emissive: 0xff9440, emissiveI: 1.15,
+  });
+  brazierHaloMat.alphaMode = Engine.ALPHA_ADD;
+  brazierHaloMat.disableDepthWrite = true;
+  brazierHaloMat.fogEnabled = false;   // firelight burns THROUGH the mist
+  // Warm ember spill on the stone beneath each bowl (static, frozen).
+  const brazierEmberMat = unlitMat(scene, {
+    name: 'brazierEmber',
+    emissiveTexture: fireGlowTex, emissive: 0xff7a26, emissiveI: 0.9,
+    alpha: 0.5,
+  });
+  brazierEmberMat.alphaMode = Engine.ALPHA_ADD;
+  brazierEmberMat.disableDepthWrite = true;
+  brazierEmberMat.fogEnabled = false;
 
   brazierPositions.forEach(([x, z, flameOnly]) => {
     const post = mkMesh(cyl(0.44, 0.6, 1.8, 8), brazierMat);
@@ -1421,6 +1607,17 @@ export function buildWorld(engine) {
     const flame = mkMesh(cone(0.55, 1.25, 7), brazierFireMat);
     flame.position.set(x, 2.6, z);
 
+    // Glow blob + ember disc (both billboard/static as noted in SceneBuilder)
+    const halo = mkMesh(disc(1.15), brazierHaloMat);
+    halo.position.set(x, 2.7, z);
+    halo.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    halo.isPickable = false;
+
+    const ember = mkMesh(disc(1.6), brazierEmberMat);
+    ember.position.set(x, 0.08, z);
+    ember.rotation.x = Math.PI / 2;   // flat on the stone
+    ember.isPickable = false;
+
     let light = null;
     if (!flameOnly) {
       light = new PointLight('bonfire', Vector3.Zero(), scene);
@@ -1430,7 +1627,7 @@ export function buildWorld(engine) {
       light.position.set(x, 3.0, z);
     }
 
-    braziers.push({ flame, light, baseIntensity: 4.5 });   // matches light.intensity set above
+    braziers.push({ flame, halo, light, baseIntensity: 4.5 });   // matches light.intensity set above
   });
 
   /* ---- Outer Perimeter Wall Ring (one south opening) ---- */
@@ -1732,6 +1929,13 @@ export function buildWorld(engine) {
   const matPropWood = standardMat(scene, { vertexColor: true, roughness: 0.95 });
   const matPropBone = standardMat(scene, { vertexColor: true, roughness: 0.85 });
   const matPuddle = standardMat(scene, { color: 0x171c24, roughness: 0.14, metalness: 0.3 });
+  // Standing water = the strongest reflector in the world: near-mirror
+  // gloss (power 110 × high alpha) so the moon glints off every puddle.
+  wetStone(matPuddle, envTex, 0.59, {
+    power: 110,
+    glossOpts: { baseAlpha: 0.72, patches: 18, streaks: 6, speckle: 700 },
+    refl: { facing: 0.4, grazing: 1.0, tint: 0xd2e2ff, bias: 0.3, power: 2.6 },
+  });
 
   /** Place `count` props under the F2 rules, then build ONE merged+instanced field. */
   const buildPropField = (count, geo, mat, opts = {}) => {
@@ -2060,6 +2264,34 @@ export function buildWorld(engine) {
   skyDome.material.disableDepthWrite = true;
   skyDome.isPickable = false;
 
+  /* ---- Distant ruined skyline (silhouettes beyond the perimeter) ----
+     A ring of black towers/spires at r 368–412 stands in for the fallen
+     kingdom this courtyard once belonged to, so the horizon never reads
+     as an empty gradient. fog: OFF on purpose — at ~380m the exp2 fog
+     would erase them entirely (fog factor ≈ 0.996) and a near-black
+     silhouette against the brighter horizon haze is exactly the read we
+     want. No colliders, not pickable, one shared unlit material: ~34
+     static meshes for a skyline in every direction. */
+  const skylineMat = unlitMat(scene, { color: 0x0a0e17, fog: false, name: 'skyline' });
+  const SKYLINE_COUNT = 34;
+  for (let i = 0; i < SKYLINE_COUNT; i += 1) {
+    const a = (i / SKYLINE_COUNT) * Math.PI * 2 + rand(-0.06, 0.06);
+    const r = rand(368, 412);
+    const x = Math.cos(a) * r;
+    const z = Math.sin(a) * r;
+    const h = rand(16, 54);
+    const w = rand(5, 14);
+    const kind = i % 3;
+    let m;
+    if (kind === 0) m = mkMesh(box(w, h, w * rand(0.6, 1.2)), skylineMat);   // keep tower
+    else if (kind === 1) m = mkMesh(cone(w * 0.5, h, 5), skylineMat);        // spire
+    else m = mkMesh(cyl(w * 0.38, w * 0.5, h, 7), skylineMat);               // broken column
+    m.position.set(x, h / 2, z);
+    m.rotation.y = rand(0, Math.PI * 2);
+    m.rotation.z = rand(-0.03, 0.03);   // slight lean — ruins, not toys
+    m.isPickable = false;
+  }
+
   /* ---- MOODY DARK FANTASY SOULS LIGHTING (Crisp contrast, zero cringe) ----
      Slot budget: 8 lights per shader. Tier 100 = global fill (always first),
      tier 60 = gameplay pools (spawn bonfire + 3 checkpoints + player lantern
@@ -2082,9 +2314,12 @@ export function buildWorld(engine) {
   fill.intensity = 1.05;
   fill.renderPriority = 100;
 
-  /* ---- Ambient Animations ---- */
+  /* ---- Ambient Animations ----
+     `playerPos` drives the per-zone fog-density lerp (null = keep the
+     base density, which is what the 'low' tier passes — graphicsConfig
+     turns zone fog off there). */
   let elapsed = 0;
-  const updateAmbience = (dt) => {
+  const updateAmbience = (dt, playerPos) => {
     elapsed += dt;
     starMat.alpha = 0.62 + Math.sin(elapsed * 0.7) * 0.12;
     faintStarMat.alpha = 0.32 + Math.sin(elapsed * 1.05 + 2.1) * 0.08;
@@ -2097,15 +2332,23 @@ export function buildWorld(engine) {
       const b = braziers[i];
       const flicker = Math.sin(elapsed * 12 + i * 2) * 0.18 + Math.sin(elapsed * 27 + i) * 0.08;
       b.flame.scaling.set(1 + flicker * 0.5, 1 + flicker, 1 + flicker * 0.5);
+      if (b.halo) {
+        const hs = 1 + flicker * 0.3;
+        b.halo.scaling.set(hs, hs, hs);   // glow breathes with the flame
+      }
       if (b.light) b.light.intensity = b.baseIntensity * (1 + flicker * 0.35);
     }
 
     // Guardian-arena braziers flicker in the same rhythm (flame-only corners
-    // carry no light to animate).
+    // carry no light to animate — their halo is what sells the fire).
     for (let i = 0; i < arenaFires.length; i += 1) {
       const b = arenaFires[i];
       const flicker = Math.sin(elapsed * 11 + i * 1.7) * 0.2 + Math.sin(elapsed * 23 + i) * 0.08;
       b.flame.scaling.set(1 + flicker * 0.5, 1 + flicker, 1 + flicker * 0.5);
+      if (b.halo) {
+        const hs = 1 + flicker * 0.3;
+        b.halo.scaling.set(hs, hs, hs);
+      }
       if (b.light) b.light.intensity = b.baseIntensity * (1 + flicker * 0.4);
     }
 
@@ -2115,6 +2358,24 @@ export function buildWorld(engine) {
       s.banner.rotation.y = s.baseYaw + Math.sin(elapsed * 1.3 + i) * 0.06;
       s.banner.rotation.z = s.baseRotZ + Math.sin(elapsed * 0.9 + i * 2) * 0.03;
     }
+
+    /* ---- Per-zone exp2 fog density (own tunables, gfx-owned) ----
+       The dread builds toward the northern sanctum (thick grave-mist on
+       the fog-gate approach) and the outer hunting belt carries a deeper
+       distance haze; the plaza stays at the clear CONFIG baseline. The
+       lerp (not a snap) means crossing a zone edge never pops. */
+    let mult = 1;
+    if (playerPos) {
+      if (playerPos.z < -70) {
+        mult *= 1 + 1.1 * Math.min(1, (-70 - playerPos.z) / 90);   // → ×2.1 at z ≈ -160
+      }
+      const rr = Math.hypot(playerPos.x, playerPos.z);
+      if (rr > 190) {
+        mult *= 1 + 0.5 * Math.min(1, (rr - 190) / 70);            // → ×1.5 at r ≈ 260
+      }
+    }
+    const target = CONFIG.arena.fogDensity * Math.min(mult, 2.6);
+    scene.fogDensity += (target - scene.fogDensity) * Math.min(1, dt * 1.6);
   };
 
   /* Seat every static on the terrain, then freeze world matrices. Hundreds
@@ -2125,8 +2386,14 @@ export function buildWorld(engine) {
      freezing those would freeze the motion too. Material-only animation
      (runes, star alpha) is safe to freeze. */
   const animatedMeshes = new Set();
-  for (let i = 0; i < braziers.length; i += 1) animatedMeshes.add(braziers[i].flame);
-  for (let i = 0; i < arenaFires.length; i += 1) animatedMeshes.add(arenaFires[i].flame);
+  for (let i = 0; i < braziers.length; i += 1) {
+    animatedMeshes.add(braziers[i].flame);
+    if (braziers[i].halo) animatedMeshes.add(braziers[i].halo);   // billboard must not freeze
+  }
+  for (let i = 0; i < arenaFires.length; i += 1) {
+    animatedMeshes.add(arenaFires[i].flame);
+    if (arenaFires[i].halo) animatedMeshes.add(arenaFires[i].halo);
+  }
   for (let i = 0; i < arenaStandards.length; i += 1) animatedMeshes.add(arenaStandards[i].banner);
   for (const m of staticMeshes) {
     m.position.y += terrainHeight(m.position.x, m.position.z);
@@ -2136,5 +2403,33 @@ export function buildWorld(engine) {
   const groundMesh = scene.getMeshByName('ground');
   if (groundMesh) groundMesh.freezeWorldMatrix();
 
-  return { scene, obstacles, colliders, updateAmbience };
+  /* ---- Audio emitter anchors (docs/INTEGRATION.md hand-off) ----
+     The world OWNS these coordinates (the AudioManager's default table
+     duplicates them); Engine re-registers this list with addEmitter() so
+     the duplicate ROAD/arena/foggate arrays can be deleted upstream.
+     ids match AudioManager's default keys exactly. */
+  const audioEmitters = [];
+  brazierPositions.forEach(([x, z], i) => {
+    audioEmitters.push({ id: `br_${i}`, x, z, kind: 'fire', gain: 0.5 });
+  });
+  {
+    const R = CONFIG.world.arenaBrazierRadius;
+    CONFIG.guardians.forEach((g) => {
+      [45, 135, 225, 315].forEach((deg, k) => {
+        const a = (deg * Math.PI) / 180;
+        audioEmitters.push({
+          id: `ab_${g.id}_${k}`,
+          x: g.x + Math.cos(a) * R,
+          z: g.z + Math.sin(a) * R,
+          kind: 'fire',
+          gain: 0.55,
+        });
+      });
+    });
+  }
+  audioEmitters.push({
+    id: 'foggate', x: 0, y: 2.6, z: CONFIG.boss.sanctumGateZ, kind: 'fog', gain: 1,
+  });
+
+  return { scene, obstacles, colliders, updateAmbience, audioEmitters };
 }

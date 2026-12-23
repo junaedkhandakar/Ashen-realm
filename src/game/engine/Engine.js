@@ -232,8 +232,30 @@ export class AshenEngine {
          exchange spatializes at the fighters instead of the listener.
          The same hooks spawn the impact VFX (sparks at the blade point). */
       onSwing: (heavy) => this.audio.swing(heavy, { pos: this.player?.position }),
-      onHitEnemy: (heavy) => {
+      onHitEnemy: (heavy, landed, critKind) => {
         const pos = this.player?.position;
+        if (critKind) {
+          // ==== INTEGRATION: criticals get their own beat ====
+          // A backstab/riposte replaces the generic clash entirely — one
+          // brutal crunch, extra trauma and a longer freeze. `backstab` is
+          // guarded until the sound bank ships it; riposte is the fallback.
+          if (critKind === 'backstab' && typeof this.audio.backstab === 'function') {
+            this.audio.backstab({ pos });
+          } else {
+            this.audio.riposte({ pos });
+          }
+          this.cameraRig?.shake(0.55);
+          this._hitStopT = 0.14;
+          const p = this.player;
+          if (p) {
+            this.vfx?.spawnImpact({
+              x: p.position.x + Math.sin(p.facing) * 1.3,
+              y: p.position.y + 1.15,
+              z: p.position.z + Math.cos(p.facing) * 1.3,
+            }, true);
+          }
+          return;
+        }
         if (heavy) this.audio.heavyHit({ pos });
         else this.audio.hit({ pos });
         this.audio.bladeClash({ pos });
@@ -249,6 +271,13 @@ export class AshenEngine {
             z: p.position.z + Math.cos(p.facing) * 1.3,
           }, heavy);
         }
+      },
+      /* ==== INTEGRATION: guard break — shield crushed, stance lost ==== */
+      onGuardBreak: (pos) => {
+        if (typeof this.audio.guardBreak === 'function') this.audio.guardBreak({ pos });
+        else this.audio.block({ pos });   // interim until the sound bank lands
+        this.cameraRig?.shake(0.4);
+        this.vfx?.spawnShieldSparks(pos, false);
       },
       onHurt: () => {
         this.audio.playerHurt({ pos: this.player?.position });
@@ -1071,9 +1100,15 @@ export class AshenEngine {
   }
 
   /** Public: spend runes on one level (called from the bonfire menu).
-      Returns the refreshed snapshot so the menu re-renders in place. */
+      Returns the refreshed snapshot so the menu re-renders in place.
+      ==== INTEGRATION: emit `levelUp` only when a level was actually
+      gained — the controller toast and the audio stinger both listen
+      for this event (it was previously never emitted). ==== */
   tryLevelUp() {
-    this._tryLevelUp();
+    const gained = this._tryLevelUp();
+    if (gained) {
+      this.hooks.onEvent?.('levelUp', { level: Progress.level });
+    }
     return this._bonfireInfo();
   }
 

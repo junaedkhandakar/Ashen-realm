@@ -54,17 +54,19 @@ Verified already wired by Engine's existing hooks (grep `audio.` in Engine.js):
 `swing` (spatial `{pos}`), `hit`/`heavyHit`, `bladeClash`, `playerHurt`, `block`,
 `parry`, `jump`, `dodge`, `heal`, plus every boss `onStrike`/`shockwave`. ✅
 
-Still owed (NOT done — need `Player.js`, read-only for the graphics agent):
-1. **Riposte** — play `this.audio.riposte({ pos })` where a crit lands
-   (Player `_sampleSwing`, `anyCrit && _critKind === 'riposte'`). Engine's
-   `onHitEnemy` does not receive the crit kind today — pass it through the hook
-   or call from the Player side via a new hook.
-2. **Backstab** — same site with `_critKind === 'backstab'` (AudioManager has no
-   distinct backstab sound; use `riposte()` or ask the audio agent for a variant).
-3. **Guard break** — Player.js `takeDamage` guard-break branch (`stamina <= 0`).
-   AudioManager has no `guardBreak()` yet → wave-2 ask; interim mapping:
-   `this.audio.block({ pos })` + a heavier `shockwave` is too much, prefer a new
-   one-shot.
+Still owed — ALL DONE ✅ (wired by me in the post-graphics Engine/Player pass):
+1. ✅ **Riposte/backstab** — `Player._sampleSwing` now reports the landing
+   opening (`critKind`, captured only when `validateCritical` passes at contact)
+   as the 3rd argument of `hooks.onHitEnemy(heavy, landed, critKind)`; Engine
+   plays `audio.backstab({pos})` when the bank has it, else `audio.riposte({pos})`,
+   with 0.14 s hit-stop, 0.55 shake and heavy impact VFX — and skips the generic
+   hit/clash pair so the critical gets its own beat.
+2. ✅ **Backstab** — distinct one-shot requested from the audio agent (session
+   follow-up in flight); Engine's call is `?.`-safe either way.
+3. ✅ **Guard break** — `Player.takeDamage` guard-break branch emits
+   `hooks.onGuardBreak(position)`; Engine implements it with
+   `audio.guardBreak({pos})` (falls back to `audio.block({pos})` until the sound
+   lands) + 0.4 shake + shield sparks.
 4. ✅ **Charge commit** — verified: `Player._startAttack` fires
    `hooks.onSwing(heavySwing)` where `heavySwing = isHeavy || isPlunge || crit`
    (Player.js), and Engine maps it to `audio.swing(heavy, { pos })` — the
@@ -88,18 +90,18 @@ Still owed:
    `{ pos: husk.position }` (spatial), and hexer variants get
    `onCast → vfx.spawnCastFlash(husk.position)` — a violet flare + spark lift
    at the caster's chest (VfxSystem dedicated `_psCast` pool).
-2. **Bolt hit feedback** — `Player.takeDamage` already plays `playerHurt`; a
-   dedicated `boltImpact({ pos })` one-shot can wait for a wave-2 audio ask.
+2. **Bolt hit feedback** — `Player.takeDamage` already plays `playerHurt`;
+   `boltImpact({ pos })` requested from the audio agent (follow-up in flight),
+   Engine wiring to follow when it lands.
 3. AI difficulty tuning lives in `CONFIG.ai.huskDefaults` + `ai/archetypes.js`
    — revisit after a playtest, not before.
 
-## From `ashen-ui` — owner: ME (Engine pass)
-1. **`levelUp` is never emitted by Engine** (controller handler + toast exist;
-   the HUD uses the bonfire menu's own `info.level` rise as confirmation).
-   Either emit `this.onEvent('levelUp', { level })` from the bonfire level-up
-   path, or delete the dead handler — prefer emitting it (the toast reads well).
+## From `ashen-ui` — owner: ME (Engine pass) — DONE ✅
+1. ✅ **`levelUp` now emitted** — `Engine.tryLevelUp()` fires
+   `hooks.onEvent('levelUp', { level: Progress.level })` only when a level was
+   actually gained (controller toast + audio stinger both light up).
 2. **`bossIntro` is emitted with no data** — the card reads the name from
    `getBossState()`; passing the name in the event payload would be cleaner but
-   is optional.
+   is optional. NOT DONE (cosmetic).
 3. Parry/riposte moment emphasis + per-kill confirmations were skipped: they
    need engine-side events. Optional polish — only if a cheap hook appears.

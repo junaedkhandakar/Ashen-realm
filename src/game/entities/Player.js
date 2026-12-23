@@ -90,7 +90,7 @@ export class Player {
     facing: Math.PI,
   }) {
     this.colliders = colliders;
-    this.hooks = hooks; // { onSwing, onHitEnemy, onHurt, onDeath, onHeal, onDodge, onSlashVfx, onRollDust, onBlock, onParry, onJump }
+    this.hooks = hooks; // { onSwing, onHitEnemy, onHurt, onDeath, onHeal, onDodge, onSlashVfx, onRollDust, onBlock, onGuardBreak, onParry, onJump }
     this.respawnPoint = { ...respawnPoint };
 
     const model = createKnightModel(scene);
@@ -564,6 +564,7 @@ export class Player {
           // grace so the follow-up combo can't delete you inside it.
           this._setState(PlayerState.GUARD_BREAK);
           this.hitInvulnT = GUARD.breakGrace;
+          this.hooks.onGuardBreak?.(this.position); // engine plays the crunch
           Feel.impact({ trauma: 0.4, dirX, dirZ });
         }
         return true;
@@ -1038,6 +1039,7 @@ export class Player {
     const candidates = combat.candidatesInCone(this, def);
     let landed = 0;
     let anyCrit = false;
+    let critKind = null;   // which opening landed — reported to the engine
 
     for (const c of candidates) {
       if (this._hitTargets.has(c.target)) continue;
@@ -1047,6 +1049,7 @@ export class Player {
       if (this._critKind) {
         if (c.target === this._critTarget && validateCritical(c.target, this._critKind, this)) {
           anyCrit = true; // def.damage already carries the crit number
+          critKind = this._critKind;
         } else {
           // Wrong body, or the opening vanished mid-swing: the normal hit.
           damage = this._critBase;
@@ -1069,7 +1072,7 @@ export class Player {
       const heavyHit = anyCrit
         || this.attackKind === 'heavy'
         || this.attackKind === 'plunge';
-      this.hooks.onHitEnemy?.(heavyHit, landed);
+      this.hooks.onHitEnemy?.(heavyHit, landed, critKind);
       if (anyCrit) Feel.impact({ trauma: 0.2, fov: 0.05 });
     }
   }

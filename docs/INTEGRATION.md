@@ -87,3 +87,14 @@ Still owed:
    dedicated `boltImpact({ pos })` one-shot can wait for a wave-2 audio ask.
 3. AI difficulty tuning lives in `CONFIG.ai.huskDefaults` + `ai/archetypes.js`
    — revisit after a playtest, not before.
+
+## From `ashen-ui` — owner: ME (Engine pass)
+1. **`levelUp` is never emitted by Engine** (controller handler + toast exist;
+   the HUD uses the bonfire menu's own `info.level` rise as confirmation).
+   Either emit `this.onEvent('levelUp', { level })` from the bonfire level-up
+   path, or delete the dead handler — prefer emitting it (the toast reads well).
+2. **`bossIntro` is emitted with no data** — the card reads the name from
+   `getBossState()`; passing the name in the event payload would be cleaner but
+   is optional.
+3. Parry/riposte moment emphasis + per-kill confirmations were skipped: they
+   need engine-side events. Optional polish — only if a cheap hook appears.

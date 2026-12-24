@@ -34,6 +34,7 @@ export const AI_BASE = {
   hearMul: 1,         // per-type hearing multiplier (hexers listen harder)
   poise: 30,          // damage absorbed before a WINDUP is broken
   poiseRegen: 1.3,    // seconds of no-damage until the poise bar drains
+  shielded: false,    // blocks frontal light hits; heavy/art/backstab breaks through
   ranged: false,      // hexer: cast bolts instead of closing to melee
   leap: null,         // stalker: committed gap-leap parameters
 };
@@ -70,6 +71,7 @@ export const ARCHETYPES = {
   brute: {
     ai: {
       poise: 80,
+      shielded: true,  // frontal guard against light spam — use Q, Shift+Q, or flank
       sight: 13,       // slow to notice, hard to shake off
     },
   },

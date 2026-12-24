@@ -230,6 +230,9 @@ export function GameBossBar({ boss }) {
 
   if (!boss || !boss.active) return null;
   const phase = boss.phase ?? 1;
+  // Phase-2 threshold comes from the boss's own config (0.5 for most,
+  // 0.45 for the Colossus) so the tick never promises a turn that is late.
+  const phase2Pct = clampPct((boss.phase2At ?? 0.5) * 100);
 
   return (
     <div className="ash-boss-bar" role="status" aria-label={`${boss.name} — phase ${phase}`}>
@@ -239,6 +242,11 @@ export function GameBossBar({ boss }) {
         <div
           className={`ash-boss-fill ${phase >= 2 ? 'ash-boss-phase2' : ''}`}
           style={{ width: `${pct}%` }}
+        />
+        <span
+          aria-hidden="true"
+          className="ash-boss-phase-tick"
+          style={{ left: `${phase2Pct}%` }}
         />
       </div>
       <div className="ash-boss-meta" aria-hidden="true">

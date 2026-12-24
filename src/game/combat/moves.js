@@ -141,6 +141,15 @@ export const PLUNGE = {
   range: 3.2, arc: Math.PI, knockback: 7.0, lunge: 4.0, lockout: 0.10,
 };
 
+/* Weapon Art (Shift + Q): Ash of War "Ashen Lunge" — long-range flame sweep
+   that cleaves up to 3 foes and breaks shields. */
+export const WEAPON_ART = {
+  damage: 58, stamina: 38,
+  startup: 0.24, active: 0.22, recovery: 0.42,
+  range: 3.8, arc: 1.55, knockback: 7.5, lunge: 11.5, lockout: 0.14,
+  maxTargets: 3,
+};
+
 /* ============================================================
    Criticals — riposte (target staggered in front of you) and
    backstab (their back turned). The OPENING is read when the swing

@@ -36,7 +36,9 @@ import {
 import { CONFIG, PlayerState } from '../config.js';
 import { standardMat, unlitMat, hexToColor3, canvasTexture } from '../core/babylonKit.js';
 import { Progress } from './Progress.js';
-import { ORB_PERKS, FLASK_SHARDS, BASE, HEAL_PCT, perkTotals } from '../progression/perks.js';
+import {
+  ORB_PERKS, FLASK_SHARDS, EXPLORATION_RELICS, BASE, HEAL_PCT, perkTotals, relicTotals,
+} from '../progression/perks.js';
 
 /* Bloodstake pickup radius (metres) — slightly wider than the orb
    2.2 so a frantic run-back claims it without pixel hunting. */
@@ -156,6 +158,8 @@ export class CommitQuest {
     this._stakeArmed = false;
     this._stakeT = 0;
     this._shards = [];   // { id, x, z, group, collected }
+    this._relics = [];   // { id, x, z, group, collected } — Exploration Relics
+    this._relicBonus = relicTotals([]);
     this._stakeMesh = null;
 
     // Build the 3 glowing floating runic relics
@@ -213,12 +217,31 @@ export class CommitQuest {
       pedestal.position.set(c.pos.x, 0.4, c.pos.z);
       colliders.push({ x: c.pos.x, z: c.pos.z, r: 0.9 });
 
+      // Diegetic sky-beacon: faint vertical shaft above uncollected Great Runes
+      // so off-road exploration has a readable sightline without a minimap.
+      const beacon = MeshBuilder.CreateCylinder(`orbBeacon_${c.id}`, {
+        diameterTop: 0.16, diameterBottom: 0.75, height: 34, tessellation: 10,
+      }, scene);
+      const beaconMat = unlitMat(scene, {
+        name: `orbBeacon_${c.id}_mat`,
+        color: c.color,
+        alpha: 0.11,
+        doubleSided: true,
+        fog: false,
+      });
+      beaconMat.alphaMode = 1; // ALPHA_ADD
+      beaconMat.disableDepthWrite = true;
+      beacon.material = beaconMat;
+      beacon.isPickable = false;
+      beacon.position.set(c.pos.x, c.pos.y + 17, c.pos.z);
+      beacon.setEnabled(!c.collected);
+
       // Guarded orbs stay hidden until their guardian falls. setEnabled hides
       // the whole subtree (meshes check isEnabled() up the parent chain); the
       // light is toggled explicitly so Babylon re-syncs mesh light sources.
       group.setEnabled(!c.guarded);
       light.setEnabled(!c.guarded);
-      this.relicMeshes.push({ group, crystal, ring, light, commit: c });
+      this.relicMeshes.push({ group, crystal, ring, light, beacon, commit: c });
     });
 
     /* ---- Estus Flask Shards (agent:ashen-prog) — two off-road pickups.
@@ -257,6 +280,41 @@ export class CommitQuest {
       const collected = Progress.hasShard(s.id);
       group.setEnabled(!collected);
       this._shards.push({ ...s, group, crystal, ring, collected });
+    });
+
+    /* ---- Exploration Relics — three off-road talismans. Same emissive
+       crystal+halo silhouette as a shard (no PointLight: the light budget
+       belongs to the six orb flames) and no collider, so a rock leaning on
+       the spot can never make one unreachable. ---- */
+    EXPLORATION_RELICS.forEach((r) => {
+      const group = new TransformNode(`relic_${r.id}`, scene);
+      group.position.set(r.x, 1.1, r.z);
+      const mat = standardMat(scene, {
+        name: `relic_${r.id}_mat`,
+        color: 0x10131c,
+        emissive: r.color,
+        emissiveI: 1.5,
+        roughness: 0.3,
+        metalness: 0.75,
+      });
+      mat.maxSimultaneousLights = 6;
+      const crystal = MeshBuilder.CreatePolyhedron(`relicCrystal_${r.id}`, { type: 1, size: 0.34 }, scene);
+      crystal.material = mat;
+      crystal.convertToFlatShadedMesh();
+      crystal.scaling.set(0.85, 1.25, 0.85);
+      crystal.parent = group;
+      const ring = MeshBuilder.CreateTorus(`relicHalo_${r.id}`, {
+        diameter: 1.15, thickness: 0.09, tessellation: 20,
+      }, scene);
+      ring.material = unlitMat(scene, {
+        name: `relicHalo_${r.id}_mat`,
+        color: r.color,
+        alpha: 0.72,
+        doubleSided: true,
+      });
+      ring.parent = group;
+      group.setEnabled(!Progress.hasRelic(r.id));
+      this._relics.push({ ...r, group, crystal, ring, collected: Progress.hasRelic(r.id) });
     });
 
     /* ---- Bloodstake marker (agent:ashen-prog) — built hidden; shown and
@@ -317,6 +375,7 @@ export class CommitQuest {
     this._applyPerks(player);
     this._updateStake(dt, player, vfx, audio);
     this._updateShards(dt, player, vfx, audio);
+    this._updateRelics(dt, player, vfx, audio);
 
     // Animate floating relics (X/Y rotation terms negate vs Three; Z stays)
     this.relicMeshes.forEach((rm, i) => {
@@ -340,6 +399,7 @@ export class CommitQuest {
         Progress.collectOrb(rm.commit.id);   // persist across reload
         rm.group.setEnabled(false); // was scene.remove(rm.group)
         rm.light.setEnabled(false);
+        rm.beacon?.setEnabled(false);
         vfx?.spawnShieldSparks(player.position, true);
         audio?.commitPickup();
 
@@ -393,7 +453,11 @@ export class CommitQuest {
 
   _recomputeTotals() {
     this._totals = perkTotals(this.commits.filter((c) => c.collected).map((c) => c.id));
+    this._relicBonus = relicTotals(Progress.relicIds);
   }
+
+  /** Exploration-relic bonus bag — Engine reads it for rune income / kill heals. */
+  get relicBonus() { return this._relicBonus; }
 
   _applyPerks(player) {
     if (!player) return;
@@ -407,7 +471,8 @@ export class CommitQuest {
       player.maxHealth = maxHp;
       if (player.health > maxHp) player.health = maxHp; // never heal past the new line
     }
-    const maxSt = BASE.maxStamina + lv * r.staminaPerLevel + t.stamina;
+    const rel = this._relicBonus;
+    const maxSt = BASE.maxStamina + lv * r.staminaPerLevel + t.stamina + rel.stamina;
     if (player.maxStamina !== maxSt) {
       player.maxStamina = maxSt;
       if (player.stamina > maxSt) player.stamina = maxSt;
@@ -435,7 +500,7 @@ export class CommitQuest {
     // means something against level-scaled damage.
     const healAmt = Math.max(BASE.healAmount, Math.round(player.maxHealth * HEAL_PCT));
     if (CONFIG.player.heal.amount !== healAmt) CONFIG.player.heal.amount = healAmt;
-    const regen = Math.round(BASE.staminaRegen * t.regen);
+    const regen = Math.round(BASE.staminaRegen * t.regen * rel.regen);
     if (CONFIG.player.staminaRegen !== regen) CONFIG.player.staminaRegen = regen;
   }
 
@@ -561,6 +626,41 @@ export class CommitQuest {
     }
   }
 
+  /* ============================================================
+     EXPLORATION RELICS — off-road talismans. Proximity claim like a
+     shard; the bonus bag (stamina / regen / healOnKill / runeMult) is
+     re-rolled by _recomputeTotals() and applied by _applyPerks() plus
+     the Engine's kill reward. Persisted in Progress.relics.
+     ============================================================ */
+
+  _updateRelics(dt, player, vfx, audio) {
+    const dead = player.state === PlayerState.DEAD;
+    for (const r of this._relics) {
+      if (r.collected) continue;
+      r.crystal.rotation.y -= dt * 1.3;
+      r.ring.rotation.y += dt * 0.7;
+      r.ring.rotation.x = -Math.sin(this._t * 1.7 + r.x) * 0.22;
+      if (dead) continue;
+      const d = Math.hypot(player.position.x - r.x, player.position.z - r.z);
+      if (d >= 2.4) continue;
+
+      r.collected = true;
+      Progress.collectRelic(r.id);
+      r.group.setEnabled(false);
+      this._recomputeTotals();
+      this._applyPerks(player);
+      // Top up the stat the relic raises so the reward lands mid-run.
+      if (r.stamina) player.stamina = Math.min(player.maxStamina, player.stamina + r.stamina);
+      vfx?.spawnShieldSparks(player.position, true);
+      audio?.commitPickup();
+      this.hooks.onCollect?.(
+        { id: r.id, name: r.name, perk: `${r.perk} (${Progress.relicCount}/${EXPLORATION_RELICS.length})` },
+        Progress.relicCount,
+        EXPLORATION_RELICS.length
+      );
+    }
+  }
+
   unsealGate(vfx, audio) {
     // Remove collider
     const idx = this.colliders.indexOf(this.gateCollider);
@@ -621,6 +721,10 @@ export class CommitQuest {
       s.collected = Progress.hasShard(s.id);
       s.group.setEnabled(!s.collected);
     });
+    this._relics.forEach((r) => {
+      r.collected = Progress.hasRelic(r.id);
+      r.group.setEnabled(!r.collected);
+    });
     this._syncStakeMesh();
     this._stakeArmed = false; // the respawned knight is alive: next death drops anew
   }
@@ -634,6 +738,7 @@ export class CommitQuest {
       // Guarded orbs go back into hiding until their guardian falls again.
       rm.group.setEnabled(!rm.commit.guarded);
       rm.light.setEnabled(!rm.commit.guarded);
+      rm.beacon?.setEnabled(!rm.commit.collected);
     });
     this.unsealed = false;
     this.fogGateMesh.isVisible = true;
@@ -644,6 +749,10 @@ export class CommitQuest {
     }
     // Progression state unwinds with the orbs (agent:ashen-prog)
     this._recomputeTotals();
+    this._relics.forEach((r) => {
+      r.collected = Progress.hasRelic(r.id);
+      r.group.setEnabled(!r.collected);
+    });
     this._stakeArmed = false;
   }
 
@@ -655,6 +764,8 @@ export class CommitQuest {
     // Progression meshes (agent:ashen-prog) — same full-dispose rule
     this._shards.forEach((s) => s.group.dispose(false, true));
     this._shards = [];
+    this._relics.forEach((r) => r.group.dispose(false, true));
+    this._relics = [];
     this._stakeMesh?.dispose(false, true);
     this._stakeMesh = null;
     this.fogGateMesh.dispose(false, true);

@@ -203,7 +203,13 @@ const AshenRealm = ({ onLeave }) => {
         toastTimerRef.current = setTimeout(() => setToast(''), 4200);
       } else if (name === 'commitCollected') {
         const { commit, count, total } = data || {};
-        const tag = commit?.id?.startsWith('shard_') ? 'FLASK SHARD' : 'GREAT RUNES';
+        // Three pickup families share this event: Great Runes (orb_* ids are
+        // plain names), Estus Flask Shards (shard_*) and Exploration Relics
+        // (relic_*) — the banner has to name the right one.
+        const id = commit?.id || '';
+        const tag = id.startsWith('shard_')
+          ? 'FLASK SHARD'
+          : id.startsWith('relic_') ? 'RELIC' : 'GREAT RUNES';
         setToast(`✠ [${tag} ${count}/${total}] ${commit?.name || 'Great Rune'} — ${commit?.perk || ''}`);
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToast(''), 4500);

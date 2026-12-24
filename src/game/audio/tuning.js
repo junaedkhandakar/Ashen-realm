@@ -108,21 +108,27 @@ export const AUDIO = {
   /* ---- Adaptive music ----
      16th-note scheduler with lookahead (the standard Web Audio clock
      pattern — setInterval only *schedules*, the context clock plays).
-     Chord loop: D minor i–VI–III–VII, a chord every 2 bars. */
+     Chord loop: D minor i–VI–III–VII, a chord every 4 bars. The grid
+     never changes speed: combat adds WEIGHT (drums), not tempo, and the
+     melody only speaks while things are calm. */
   music: {
-    bpm: 100,
+    bpm: 66,           // slow — a dirge, not a march
     lookahead: 0.18,   // seconds of events kept scheduled ahead of the clock
     tickMs: 40,        // scheduler interval
-    chordEvery: 32,    // steps (16ths) per chord — 2 bars
+    chordEvery: 64,    // steps (16ths) per chord — 4 bars
     // layer gain ramps (setTargetAtTime time constants, seconds)
     rampFast: 0.35,
     rampSlow: 1.4,
     // intensity → layer thresholds (see AdaptiveMusic.setIntensity)
     pulseAt: 0.12,
-    drumsAt: 0.4,
-    stringsAt: 0.55,
+    drumsAt: 0.45,
+    motifChance: 0.55, // probability a chord gets a melody phrase
     lowHpAt: 0.35,     // hp ratio under which the tension layer wakes
     lowHpFull: 0.08,
+    /* Shared output lowpass — the "never harsh" guard. It opens a little
+       with combat but never past toneHot, so nothing can buzz. */
+    toneRest: 2200,
+    toneHot: 3600,
   },
 
   /* ---- Stinger dedupe windows (ms) ----

@@ -5,41 +5,67 @@
    lookahead clock (setInterval only PLAYS CATCH-UP scheduling;
    the AudioContext clock does the actual timing).
 
-   Layers, all summed into the music bus:
-     drone    — detuned sub-saw foundation (always on in game)
-     pad      — minor-triad saws gliding through the i–VI–III–VII
-                chord loop; filter opens as combat intensity rises
-     pulse    — 8th-note root/fifth plucks (enters at low intensity)
-     drums    — kick + frame-drum patterns (mid intensity)
-     strings  — octave tremolo saws (high intensity)
-     boss     — 16th ostinato + brass stabs (boss mode)
-     choir    — formant-filtered "ah" pad (boss mode)
-     hp       — heartbeat + shimmer cluster (low-HP tension)
+   TONE RULES (the previous score broke all of these, which is
+   why it grated):
+     • no bright waveforms. Pads and the drone are sine/triangle
+       behind a lowpass; the one sawtooth left (the boss ostinato)
+       sits under a 520 Hz lowpass, which is what makes it read as
+       a bowed low string instead of a buzz.
+     • no constant pulse. Combat adds WEIGHT (low drums), never
+       a faster grid; the grid never changes.
+     • chords CROSSFADE (each chord is its own long envelope that
+       overlaps the next) instead of gliding — portamento on
+       sustained oscillators sounds like a siren.
+     • nothing sits above ~4 kHz except a soft bell partial.
+     • every layer stays in D natural minor. Dissonance is
+       reserved for the phase-2 sting alone.
 
-   Intensity comes from the AudioManager's combat-heat model;
-   boss/phase/hp are explicit states. Everything ramps through
-   setTargetAtTime so layer entries/exits are smooth.
+   Layers, all summed into the music bus through one shared
+   lowpass that opens slightly with intensity:
+     drone    — D pedal (sine sub + filtered triangle), always on
+     pad      — slow open-voiced chords, 4 bars each, overlapping
+     melody   — sparse bell phrases from D minor pentatonic
+     pulse    — deep war-drum on the half notes (combat)
+     drums    — soft shaker + off-beat drum (heavy combat)
+     boss     — low cello-like ostinato in eighths (boss mode)
+     hp       — heartbeat that quickens as health drops
+     sting    — always-on bus for the one-shot musical stings
    ============================================================ */
 
 import { AUDIO } from './tuning.js';
-import { rnd, sm, tone, noiseBurst, metalCluster, bellFM } from './synth.js';
+import { rnd, sm, noiseBurst, bellFM } from './synth.js';
 
 const M = AUDIO.music;
 
-/* D minor: i–VI–III–VII, one chord every 2 bars */
-const PROG = [73.42, 58.27, 87.31, 65.41]; // D2, Bb1, F2, C2
-const MIN3 = Math.pow(2, 3 / 12);
-const PERF5 = Math.pow(2, 7 / 12);
+const D2 = 73.42;
+const hz = (semi) => D2 * Math.pow(2, semi / 12);
 
-/* 16th-note patterns (semitones over the chord root / step indices) */
-const PULSE = [0, 0, 7, 0, 3, 0, 7, 10];        // eighths
-const KICK = [0, 10];                            // half-time feel
-const BOSS_KICK = [0, 6, 10];
-const P2_KICK = [0, 4, 6, 10, 14];
-const DRUM = [8];
-const BOSS_DRUM = [4, 8, 12];
-const P2_DRUM = [2, 6, 8, 12, 14];
-const OST = [0, 0, 12, 0, 0, 7, 0, 10, 0, 0, 12, 0, 3, 0, 7, 0]; // boss 16ths
+/* i – VI – III – VII in D minor. Voiced open on purpose: no two
+   pad notes sit a semitone apart in the low mids, which is what
+   turns a pad into mud. Semitones are relative to D2. */
+const CHORDS = [
+  { bass: 0, pad: [7, 12, 15, 26] },   // Dm(add9)  — D  A  D  F  E
+  { bass: -4, pad: [3, 12, 19] },      // Bbmaj7    — Bb F  D  A
+  { bass: 3, pad: [10, 15, 17] },      // F(add9)   — F  C  F  G
+  { bass: -2, pad: [5, 12, 17] },      // Csus2     — C  G  D  G
+];
+
+/* Melody phrases: D minor pentatonic (D F G A C), as semitones
+   above D4, with the step (16th) each note starts on. Sparse by
+   design — a phrase is a breath, not a line. */
+const D4 = hz(24);
+const PHRASES = [
+  [[7, 0], [10, 4], [7, 8], [5, 14]],
+  [[12, 0], [10, 6], [7, 12]],
+  [[3, 0], [5, 4], [7, 8], [3, 18]],
+  [[10, 0], [7, 4], [5, 10]],
+  [[0, 2], [3, 6], [7, 12], [5, 20]],
+];
+
+/* Boss ostinato — eighth notes around the chord root, in the low
+   register. Stays diatonic; the menace comes from the register
+   and the repetition, not from a tritone. */
+const OST = [0, 0, 7, 0, 3, 0, 7, 5];
 
 export class AdaptiveMusic {
   /**
@@ -67,29 +93,32 @@ export class AdaptiveMusic {
     this._disposed = false;
   }
 
-  /* ---- Layer graph (continuous oscillators) ---- */
+  /* ---- Layer graph ---- */
 
   _buildLayers() {
     const ctx = this.ctx;
     const t0 = ctx.currentTime;
-    const L = { oscs: [], gains: [] };
+    const L = { oscs: [], nodes: [], gains: [] };
 
-    // helper: named layer gain → dest
+    /* One shared output lowpass: this is the "never harsh" guard.
+       It opens a little with intensity, but never past M.toneHot. */
+    const outLp = ctx.createBiquadFilter();
+    outLp.type = 'lowpass';
+    outLp.frequency.value = M.toneRest;
+    outLp.Q.value = 0.5;
+    outLp.connect(this.dest);
+    L.outLp = outLp;
+    L.nodes.push(outLp);
+
     const mkGain = (name, v) => {
       const g = ctx.createGain();
       g.gain.value = v;
-      g.connect(this.dest);
+      g.connect(outLp);
       L.gains.push(g);
       L[name] = g;
       return g;
     };
 
-    // ---- drone: sub foundation, always present in game
-    mkGain('drone', 0.0001);
-    const droneLp = ctx.createBiquadFilter();
-    droneLp.type = 'lowpass';
-    droneLp.frequency.value = 150;
-    droneLp.connect(L.drone);
     const mkOsc = (type, freq, detune, dest) => {
       const o = ctx.createOscillator();
       o.type = type;
@@ -100,82 +129,42 @@ export class AdaptiveMusic {
       L.oscs.push(o);
       return o;
     };
-    mkOsc('sawtooth', PROG[0] / 2, -6, droneLp);
-    mkOsc('sawtooth', PROG[0] / 2, 7, droneLp);
-    mkOsc('sine', PROG[0] / 2, 0, L.drone);
 
-    // ---- pad: 4 minor-triad saws, filter opens with intensity
+    // ---- drone: a D pedal that breathes. Sub sine + a triangle
+    // an octave up behind a 180 Hz lowpass (no beating pair).
+    mkGain('drone', 0.0001);
+    const droneLp = ctx.createBiquadFilter();
+    droneLp.type = 'lowpass';
+    droneLp.frequency.value = 180;
+    droneLp.connect(L.drone);
+    L.nodes.push(droneLp);
+    const sub = ctx.createGain();
+    sub.gain.value = 0.6;
+    sub.connect(L.drone);
+    L.nodes.push(sub);
+    mkOsc('sine', hz(-12), 0, sub);
+    mkOsc('triangle', hz(0), 0, droneLp);
+    // Slow LFO on the sub's gain so the pedal swells in and out instead
+    // of sitting as a constant hum. It rides `sub`, NOT the layer gain:
+    // the layer gain is automated to ~0 on pause, and an LFO summing
+    // into that would push it negative (audible, phase-inverted).
+    const breathDepth = ctx.createGain();
+    breathDepth.gain.value = 0.12;
+    breathDepth.connect(sub.gain);
+    L.nodes.push(breathDepth);
+    mkOsc('sine', 0.07, 0, breathDepth);
+
+    // ---- event buses (scheduled voices land here)
     mkGain('pad', 0.0001);
-    const padLp = ctx.createBiquadFilter();
-    padLp.type = 'lowpass';
-    padLp.frequency.value = 320;
-    padLp.Q.value = 0.9;
-    padLp.connect(L.pad);
-    L.padLp = padLp;
-    L.chord = [
-      mkOsc('sawtooth', PROG[0], -5, padLp),
-      mkOsc('sawtooth', PROG[0] * MIN3, 4, padLp),
-      mkOsc('sawtooth', PROG[0] * PERF5, -3, padLp),
-      mkOsc('sawtooth', PROG[0] * 2, 6, padLp),
-    ];
-
-    // ---- strings: octave-up tremolo pair (high-intensity layer)
-    mkGain('strings', 0.0001);
-    const strLp = ctx.createBiquadFilter();
-    strLp.type = 'lowpass';
-    strLp.frequency.value = 2000;
-    strLp.connect(L.strings);
-    const trem = ctx.createOscillator(); // slow tremolo = nervous tension
-    trem.frequency.value = 5.4;
-    const tremDepth = ctx.createGain();
-    tremDepth.gain.value = 0.35;
-    trem.connect(tremDepth);
-    trem.start(t0);
-    L.oscs.push(trem);
-    L.str = [
-      mkOsc('sawtooth', PROG[0] * 4, -7, strLp),
-      mkOsc('sawtooth', PROG[0] * 4 * PERF5, 8, strLp),
-    ];
-    tremDepth.connect(L.strings.gain);
-
-    // ---- boss choir: 3 saws through vowel formants ("ah")
-    mkGain('choir', 0.0001);
-    const choirSrc = ctx.createGain();
-    choirSrc.gain.value = 0.5;
-    L.choirOscs = [PROG[0] * 2, PROG[0] * 2 * MIN3, PROG[0] * 2 * PERF5].map((f, i) =>
-      mkOsc('sawtooth', f, i * 5 - 5, choirSrc)
-    );
-    L.choirSrc = choirSrc;
-    [[330, 1.0, 8], [950, 0.6, 9], [2450, 0.28, 10]].forEach(([ff, lvl, q]) => {
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.value = ff;
-      bp.Q.value = q;
-      const g = ctx.createGain();
-      g.gain.value = lvl;
-      choirSrc.connect(bp);
-      bp.connect(g);
-      g.connect(L.choir);
-    });
-
-    // ---- low-HP tension: shimmer cluster + its own tremolo
-    mkGain('hp', 0.0001);
-    const hpTrem = ctx.createOscillator();
-    hpTrem.frequency.value = 6.2;
-    const hpTremDepth = ctx.createGain();
-    hpTremDepth.gain.value = 0.5;
-    hpTrem.connect(hpTremDepth);
-    hpTrem.start(t0);
-    L.oscs.push(hpTrem);
-    [2937, 3701, 4313].forEach((f) => {
-      const o = mkOsc('sine', f, rnd(-8, 8), L.hp);
-      hpTremDepth.connect(o.detune); // detune wobble = uneasy shimmer
-    });
-
-    // ---- per-layer event buses (scheduled notes land here)
+    mkGain('melody', 0.0001);
     mkGain('pulse', 0.0001);
     mkGain('drums', 0.0001);
     mkGain('bossNotes', 0.0001);
+    mkGain('hp', 0.0001);
+    // Stings must never be swallowed by a layer that happens to be
+    // faded out (the phase-2 sting fires exactly when the boss layer
+    // is still ramping up), so they get their own always-on bus.
+    mkGain('stingBus', 1);
 
     this._layers = L;
   }
@@ -187,8 +176,8 @@ export class AdaptiveMusic {
       try { o.stop(); } catch { /* already stopped */ }
       try { o.disconnect(); } catch { /* gone */ }
     }
-    for (const g of L.gains) {
-      try { g.disconnect(); } catch { /* gone */ }
+    for (const n of [...L.nodes, ...L.gains]) {
+      try { n.disconnect(); } catch { /* gone */ }
     }
     this._layers = null;
   }
@@ -202,7 +191,6 @@ export class AdaptiveMusic {
     this._running = true;
     this._stepIdx = 0;
     this._nextT = this.ctx.currentTime + 0.12;
-    // initial layer state (drone in, everything else gated by intensity)
     this._applyGains();
     this._timer = setInterval(() => this._schedule(), M.tickMs);
   }
@@ -275,16 +263,28 @@ export class AdaptiveMusic {
       g.gain.cancelScheduledValues(t);
       g.gain.setTargetAtTime(idle ? 0.0001 : Math.max(0.0001, v), t, idle ? M.rampFast : M.rampSlow);
     };
-    ramp(L.drone, 0.5);
-    ramp(L.pad, 0.42 - sm(I, 0.7, 1) * 0.1);
-    ramp(L.pulse, sm(I, M.pulseAt, M.pulseAt + 0.3) * 0.85);
-    ramp(L.drums, sm(I, M.drumsAt, M.drumsAt + 0.35) * 0.9);
-    ramp(L.strings, sm(I, M.stringsAt, M.stringsAt + 0.4) * 0.85);
-    ramp(L.bossNotes, this._boss ? 0.6 : 0.0001);
-    ramp(L.choir, this._boss ? 0.5 : 0.0001);
-    ramp(L.hp, sm(this._hp, M.lowHpAt, M.lowHpFull) * 0.9);
-    // pad filter opens with intensity — brighter = more urgent
-    if (L.padLp) L.padLp.frequency.setTargetAtTime(320 + I * 1100 + (this._phase >= 2 ? 400 : 0), t, 0.6);
+    ramp(L.drone, 0.34);
+    ramp(L.pad, 0.6);
+    ramp(L.melody, 0.75);
+    // Combat adds weight, never a faster grid.
+    ramp(L.pulse, sm(I, M.pulseAt, M.pulseAt + 0.25) * 0.7);
+    ramp(L.drums, sm(I, M.drumsAt, M.drumsAt + 0.3) * 0.6);
+    ramp(L.bossNotes, this._boss ? 0.55 : 0.0001);
+    ramp(L.hp, sm(this._hp, M.lowHpAt, M.lowHpFull) * 0.8);
+    // The sting bus only follows the pause/stop fade — never a layer
+    // level — so a sting is audible whenever the score is running.
+    if (idle) {
+      L.stingBus.gain.cancelScheduledValues(t);
+      L.stingBus.gain.setTargetAtTime(0.0001, t, M.rampFast);
+    } else {
+      L.stingBus.gain.cancelScheduledValues(t);
+      L.stingBus.gain.setTargetAtTime(1, t, M.rampFast);
+    }
+    if (L.outLp) {
+      L.outLp.frequency.setTargetAtTime(
+        M.toneRest + I * (M.toneHot - M.toneRest) + (this._phase >= 2 ? 300 : 0), t, 0.8
+      );
+    }
   }
 
   /* ---- Lookahead scheduler ---- */
@@ -311,164 +311,229 @@ export class AdaptiveMusic {
     if (!L) return;
     const s = i % 16;
     const bar = Math.floor(i / 16);
-    const root = PROG[Math.floor(i / M.chordEvery) % PROG.length];
     const I = this._intensity;
     const boss = this._boss;
     const d = Math.max(0, t - this.ctx.currentTime); // delay for the synth helpers
+    const stepDur = 60 / M.bpm / 4;
 
-    // chord change → glide the continuous layers (no clicks, portamento)
-    if (i % M.chordEvery === 0) this._retune(root, t);
+    // ---- chord change: a fresh, overlapping chord every M.chordEvery steps
+    if (i % M.chordEvery === 0) {
+      const chord = CHORDS[Math.floor(i / M.chordEvery) % CHORDS.length];
+      const hold = M.chordEvery * stepDur;
+      this._padChord(chord, d, hold);
 
-    // ---- pulse: 8th-note root/fifth plucks
-    if (I > M.pulseAt && s % 2 === 0) {
-      const semi = PULSE[(s / 2) % PULSE.length];
-      tone(this.ctx, L.pulse, {
-        freq: root * 2 * Math.pow(2, semi / 12), dur: rnd(0.13, 0.19),
-        type: 'triangle', vol: rnd(0.1, 0.15), delay: d, attack: 0.006,
-      });
-    }
-
-    // ---- drums
-    if (I > M.drumsAt) {
-      const kicks = boss ? (this._phase >= 2 ? P2_KICK : BOSS_KICK) : KICK;
-      const drums = boss ? (this._phase >= 2 ? P2_DRUM : BOSS_DRUM) : DRUM;
-      if (kicks.includes(s)) this._kick(t, boss ? 0.55 : 0.42);
-      if (drums.includes(s)) this._frameDrum(t, boss ? 0.34 : 0.26);
-      // 4-bar fill: tom run into the phrase restart
-      if (s === 14 && bar % 4 === 3) {
-        for (let k = 0; k < 3; k += 1) {
-          this._tom(t + k * 0.07, 150 - k * 25, 0.2 + k * 0.08);
+      // A phrase is a breath: only some chords get one, and never two
+      // in a row while the player is deep in a fight.
+      if (Math.random() < M.motifChance && I < 0.8) {
+        const phrase = PHRASES[(Math.random() * PHRASES.length) | 0];
+        for (const [semi, at] of phrase) {
+          this._bell(D4 * Math.pow(2, semi / 12), d + at * stepDur, rnd(1.6, 2.4));
         }
       }
     }
 
-    // ---- boss layer: driving 16th ostinato + bar-head brass stab
-    if (boss) {
-      const semi = OST[s];
-      tone(this.ctx, L.bossNotes, {
-        freq: root * Math.pow(2, semi / 12), dur: rnd(0.1, 0.15),
-        type: 'sawtooth', vol: rnd(0.06, 0.09), delay: d, attack: 0.004,
-      });
-      if (s === 0 && bar % 2 === 0) {
-        // brass stab: root + tritone — hostile by construction
-        [root * 2, root * 2 * Math.pow(2, 6 / 12)].forEach((f) => {
-          tone(this.ctx, L.bossNotes, {
-            freq: f, dur: rnd(0.4, 0.55), type: 'sawtooth',
-            vol: 0.07, delay: d, attack: 0.02,
-          });
-        });
-      }
+    // ---- pulse: a deep war-drum on the half notes. Two hits per bar.
+    if (I > M.pulseAt) {
+      if (s === 0) this._drum(L.pulse, d, 0.5, 78);
+      else if (s === 8) this._drum(L.pulse, d, 0.32, 70);
+    }
+
+    // ---- drums: soft shaker on the off-beats + a pickup hit
+    if (I > M.drumsAt) {
+      if (s % 4 === 2) this._shaker(d, 0.05);
+      if (s === 12 && bar % 2 === 1) this._drum(L.drums, d, 0.26, 96);
+      if (this._phase >= 2 && s % 2 === 1) this._shaker(d, 0.03);
+    }
+
+    // ---- boss: low ostinato in eighths, on the chord root
+    if (boss && s % 2 === 0) {
+      const chord = CHORDS[Math.floor(i / M.chordEvery) % CHORDS.length];
+      const semi = OST[(s / 2) % OST.length];
+      this._cello(hz(chord.bass) * Math.pow(2, semi / 12), d, stepDur * 1.9);
     }
 
     // ---- low-HP heartbeat: interval tightens as health drops
     if (this._hp < M.lowHpAt) {
       const gap = this._hp < 0.08 ? 4 : this._hp < 0.2 ? 6 : 8;
-      if (s % gap === 0) this._heartbeat(t, L.hp);
+      if (s % gap === 0) this._heartbeat(d, L.hp);
     }
   }
 
-  /** Glide every continuous layer to the new chord (called on chord change). */
-  _retune(root, t) {
-    const L = this._layers;
-    const tc = 0.3;
-    L.chord.forEach((o, i) => {
-      const mult = [1, MIN3, PERF5, 2][i];
-      o.frequency.setTargetAtTime(root * mult, t, tc);
-    });
-    if (L.str) {
-      L.str[0].frequency.setTargetAtTime(root * 4, t, tc);
-      L.str[1].frequency.setTargetAtTime(root * 4 * PERF5, t, tc);
+  /* ---- Voices ---- */
+
+  /** One soft sustained note: two detuned triangles behind a lowpass. */
+  _padNote(freq, delay, hold, vol, dest = this._layers.pad) {
+    const ctx = this.ctx;
+    const t0 = ctx.currentTime + delay;
+    const atk = Math.min(2.4, hold * 0.35);
+    const rel = 3.2; // overlaps the next chord — this IS the crossfade
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 900;
+    lp.Q.value = 0.4;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + atk);
+    g.gain.setValueAtTime(vol, t0 + hold);
+    g.gain.linearRampToValueAtTime(0.0001, t0 + hold + rel);
+    lp.connect(g);
+    g.connect(dest);
+
+    for (const detune of [-4, 5]) {
+      const o = ctx.createOscillator();
+      o.type = 'triangle';
+      o.frequency.value = freq;
+      o.detune.value = detune;
+      o.connect(lp);
+      o.start(t0);
+      o.stop(t0 + hold + rel + 0.1);
     }
-    if (L.choirOscs) {
-      L.choirOscs.forEach((o, i) => {
-        const mult = [2, 2 * MIN3, 2 * PERF5][i];
-        o.frequency.setTargetAtTime(root * mult, t, tc);
-      });
-    }
+    // Linear envelopes never reach zero, so the stop() above is what
+    // actually frees the node; disconnect on end to drop the graph.
+    const end = (hold + rel + 0.2) * 1000;
+    setTimeout(() => { try { g.disconnect(); } catch { /* gone */ } }, end);
   }
 
-  /* ---- Percussion voices (scheduled on layer gains) ---- */
-
-  _kick(t, vol) {
-    const ctx = this.ctx;
-    const d = Math.max(0, t - ctx.currentTime);
-    tone(ctx, L_or(this, 'drums'), {
-      freq: rnd(115, 135), freqEnd: rnd(42, 48), dur: 0.16, type: 'sine', vol, delay: d, attack: 0.004,
-    });
-    noiseBurst(ctx, this.cache, L_or(this, 'drums'), {
-      dur: 0.03, vol: vol * 0.3, f0: 3000, type: 'highpass', delay: d,
+  _padChord(chord, delay, hold) {
+    // Bass: one sine an octave below the pad, felt more than heard.
+    this._padNote(hz(chord.bass), delay, hold, 0.11);
+    chord.pad.forEach((semi, i) => {
+      // Upper voices a touch quieter so the top note never pokes out.
+      this._padNote(hz(semi), delay + i * 0.08, hold, 0.075 - i * 0.008);
     });
   }
 
-  _frameDrum(t, vol) {
-    const ctx = this.ctx;
-    const d = Math.max(0, t - ctx.currentTime);
-    // skin: bandpassed noise + a pitched body
-    noiseBurst(ctx, this.cache, L_or(this, 'drums'), {
-      dur: 0.12, vol: vol * 0.8, f0: rnd(500, 700), f1: rnd(280, 380), type: 'bandpass', Q: 1.4, delay: d,
-    });
-    tone(ctx, L_or(this, 'drums'), {
-      freq: rnd(88, 104), freqEnd: rnd(60, 72), dur: 0.14, type: 'sine', vol, delay: d, attack: 0.004,
+  /** Sparse melody voice: a mellow FM bell (low index = no clang). */
+  _bell(freq, delay, dur) {
+    bellFM(this.ctx, this._layers.melody, {
+      freq, dur, vol: 0.05, ratio: 2.0, index: 0.9, delay, attack: 0.02,
     });
   }
 
-  _tom(t, freq, vol) {
+  /** Deep drum: a sine that falls in pitch + a muffled thud. */
+  _drum(dest, delay, vol, freq) {
     const ctx = this.ctx;
-    const d = Math.max(0, t - ctx.currentTime);
-    tone(ctx, L_or(this, 'drums'), {
-      freq, freqEnd: freq * 0.55, dur: 0.22, type: 'sine', vol, delay: d, attack: 0.004,
+    const t0 = ctx.currentTime + delay;
+    const o = ctx.createOscillator();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(freq, t0);
+    o.frequency.exponentialRampToValueAtTime(freq * 0.55, t0 + 0.45);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.55);
+    o.connect(g);
+    g.connect(dest);
+    o.start(t0);
+    o.stop(t0 + 0.7);
+    setTimeout(() => { try { g.disconnect(); } catch { /* gone */ } }, 900);
+    noiseBurst(ctx, this.cache, dest, {
+      dur: 0.09, vol: vol * 0.25, f0: 240, f1: 120, type: 'lowpass', delay,
     });
   }
 
-  _heartbeat(t, dest) {
+  _shaker(delay, vol) {
+    noiseBurst(this.ctx, this.cache, this._layers.drums, {
+      dur: 0.05, vol, f0: rnd(4200, 5200), type: 'bandpass', Q: 1.2, delay, attack: 0.004,
+    });
+  }
+
+  /** Low bowed-string-ish note for the boss ostinato. A triangle body
+   *  plus a quiet sawtooth an octave up, both under a 520 Hz lowpass:
+   *  the saw supplies the bowed edge, the filter removes the buzz. */
+  _cello(freq, delay, dur) {
     const ctx = this.ctx;
-    const d = Math.max(0, t - ctx.currentTime);
-    // lub-dub: two low thumps, the second quieter and close behind
-    tone(ctx, dest, { freq: 62, freqEnd: 40, dur: 0.12, type: 'sine', vol: 0.5, delay: d, attack: 0.01 });
-    tone(ctx, dest, { freq: 58, freqEnd: 38, dur: 0.1, type: 'sine', vol: 0.32, delay: d + 0.17, attack: 0.01 });
+    const t0 = ctx.currentTime + delay;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 520;
+    lp.Q.value = 0.6;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(0.085, t0 + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    lp.connect(g);
+    g.connect(this._layers.bossNotes);
+
+    const body = ctx.createOscillator();
+    body.type = 'triangle';
+    body.frequency.value = freq;
+    body.connect(lp);
+    body.start(t0);
+    body.stop(t0 + dur + 0.1);
+
+    const edge = ctx.createOscillator();
+    edge.type = 'sawtooth';
+    edge.frequency.value = freq * 2;
+    const edgeGain = ctx.createGain();
+    edgeGain.gain.value = 0.25;
+    edge.connect(edgeGain);
+    edgeGain.connect(lp);
+    edge.start(t0);
+    edge.stop(t0 + dur + 0.1);
+
+    setTimeout(() => { try { g.disconnect(); } catch { /* gone */ } }, (dur + 0.3) * 1000);
+  }
+
+  _heartbeat(delay, dest) {
+    const ctx = this.ctx;
+    const thump = (at, vol) => {
+      const t0 = ctx.currentTime + at;
+      const o = ctx.createOscillator();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(58, t0);
+      o.frequency.exponentialRampToValueAtTime(38, t0 + 0.14);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.linearRampToValueAtTime(vol, t0 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.22);
+      o.connect(g);
+      g.connect(dest);
+      o.start(t0);
+      o.stop(t0 + 0.3);
+      setTimeout(() => { try { g.disconnect(); } catch { /* gone */ } }, 500);
+    };
+    thump(delay, 0.42);          // lub
+    thump(delay + 0.19, 0.26);   // dub
   }
 
   /* ---- Stings (musical, fire outside the grid) ---- */
 
   /**
    * Fire a one-shot musical sting on the music bus.
-   * 'phase2' — timpani roll into a dissonant brass stab + crash:
-   * the score spikes and the pattern switches to the phase-2 sets.
+   * 'phase2' — a drum roll into a low bell cluster and a breath of
+   * noise. Dark, not loud.
+   * 'tension' — a slow swell on root + fifth when combat re-engages.
    */
   sting(name) {
     if (!this._running || this._disposed || this.ctx.state !== 'running') return 0;
     const ctx = this.ctx;
-    const root = PROG[Math.floor(this._stepIdx / M.chordEvery) % PROG.length];
+    const chord = CHORDS[Math.floor(this._stepIdx / M.chordEvery) % CHORDS.length];
+    const root = hz(chord.bass);
     let dur = 0;
     if (name === 'phase2') {
-      // accelerating timpani roll
       let at = 0.03;
-      for (let k = 0; k < 5; k += 1) {
-        tone(ctx, this.dest, {
-          freq: rnd(90, 110), freqEnd: rnd(55, 66), dur: 0.18, type: 'sine',
-          vol: 0.14 + k * 0.05, delay: at, attack: 0.004,
-        });
-        at += 0.1 - k * 0.012;
+      for (let k = 0; k < 4; k += 1) {
+        this._drum(this._layers.stingBus, at, 0.2 + k * 0.07, 84 - k * 4);
+        at += 0.16 - k * 0.02;
       }
-      // brass stab: root + tritone + fifth stack
-      [root * 2, root * 2 * Math.pow(2, 6 / 12), root * 2 * PERF5].forEach((f, i) => {
-        tone(ctx, this.dest, {
-          freq: f, dur: 1.1, type: 'sawtooth', vol: 0.1 - i * 0.02, delay: at, attack: 0.03,
+      // Root + minor second + fifth, low and soft: unease without a shriek.
+      [1, Math.pow(2, 1 / 12), Math.pow(2, 7 / 12)].forEach((r, i) => {
+        bellFM(ctx, this._layers.stingBus, {
+          freq: root * 2 * r, dur: 2.2, vol: 0.07 - i * 0.015,
+          ratio: 1.41, index: 1.4, delay: at, attack: 0.01,
         });
       });
-      // crash
-      noiseBurst(ctx, this.cache, this.dest, {
-        dur: 1.0, vol: 0.1, f0: 7000, f1: 3000, type: 'highpass', delay: at, attack: 0.01,
+      noiseBurst(ctx, this.cache, this._layers.stingBus, {
+        dur: 1.4, vol: 0.04, f0: 900, f1: 300, type: 'lowpass', delay: at, attack: 0.3,
       });
-      metalCluster(ctx, this.dest, { base: 460, dur: 1.2, vol: 0.08, partials: [1, 1.53, 2.27, 3.11], delay: at });
-      dur = 2.4;
+      dur = 2.6;
     }
     if (name === 'tension') {
-      // rising dissonant swell used when combat re-engages
-      [root, root * Math.pow(2, 6 / 12)].forEach((f) => {
-        tone(ctx, this.dest, { freq: f, dur: 1.4, type: 'sawtooth', vol: 0.07, attack: 0.6 });
+      [1, Math.pow(2, 7 / 12)].forEach((r) => {
+        this._padNote(root * r, 0, 1.2, 0.06, this._layers.stingBus);
       });
-      dur = 1.8;
+      dur = 2.0;
     }
     return dur;
   }
@@ -481,10 +546,4 @@ export class AdaptiveMusic {
     clearTimeout(this._teardownAt);
     this._teardownLayers();
   }
-}
-
-/* small accessor so the percussion helpers read the drums layer
-   without threading it through every call */
-function L_or(self, key) {
-  return self._layers ? self._layers[key] : self.dest;
 }

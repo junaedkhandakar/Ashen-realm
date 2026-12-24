@@ -17,6 +17,7 @@ const blank = () => ({
   level: 1,
   stake: null,   // { x, z, runes } — where you died holding runes (null = none)
   shards: [],    // ids of collected Estus Flask Shards (progression/perks.js)
+  relics: [],    // ids of collected Exploration Relics (progression/perks.js)
 });
 
 let cache = null;
@@ -87,6 +88,16 @@ export const Progress = {
     if (!s.shards.includes(id)) { s.shards.push(id); save(); }
   },
   get shardCount() { return load().shards.length; },
+
+  /* ---- Exploration Relics (off-road talismans) ---- */
+  hasRelic: (id) => Boolean(id) && load().relics.includes(id),
+  collectRelic(id) {
+    if (!id) return;
+    const s = load();
+    if (!s.relics.includes(id)) { s.relics.push(id); save(); }
+  },
+  get relicIds() { return load().relics; },
+  get relicCount() { return load().relics.length; },
 
   /* ---- Full wipe (New Game) ---- */
   reset() { cache = blank(); save(); },

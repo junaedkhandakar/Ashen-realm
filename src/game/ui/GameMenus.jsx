@@ -347,6 +347,7 @@ export function GameControls({ onBack }) {
     ['Right Click (Tap on hit)', 'Shield Parry (deflects & staggers attacker!)'],
     ['Q / MMB (tap)', 'Heavy Leaping Attack / Slam'],
     ['Q / MMB (hold)', 'Charge Heavy — waits at the top, up to +75% damage (dodge to feint)'],
+    ['Shift + Q', 'Weapon Art — Ashen Lunge (cleaves & breaks shields)'],
     ['Tab', 'Toggle Lock-On targeting'],
     ['R', 'Realign the camera behind you'],
     ['E', 'Heal with Estus Flask'],

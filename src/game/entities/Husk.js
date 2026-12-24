@@ -177,6 +177,7 @@ export class Husk {
     this._atkCdScale = 0.85 + Math.random() * 0.4;
     this._lane = 0.2 + Math.random() * 0.4;
     this._willFeint = false;
+    this._delayedHeavy = false;   // this swing is the long-windup, heavier hit
     this._windupShort = 0;
     this._defT = 0;
     /* ---- AI layer state (agent:ashen-ai) ---- */
@@ -318,7 +319,7 @@ export class Husk {
    *     A full meter breaks the WINDUP (interrupted mid-swing), but
    *     STRIKE stays uninterruptible: hits landed must resolve.
    */
-  takeDamage(amount, dirX, dirZ, knockback = 0) {
+  takeDamage(amount, dirX, dirZ, knockback = 0, guardBreak = false) {
     if (this.dead) return false;
     const kx = Number.isFinite(dirX) ? dirX : 0;
     const kz = Number.isFinite(dirZ) ? dirZ : 0;
@@ -327,12 +328,22 @@ export class Husk {
     const fwX = Math.sin(this.facing);
     const fwZ = Math.cos(this.facing);
     const behind = (-kx * fwX + -kz * fwZ) < -0.2;
-    const dmg = behind ? amount * 1.6 : amount;
+
+    // Shielded brutes deflect frontal light hits when poised in CHASE/COOLDOWN.
+    const guarded = Boolean(
+      this.ai?.shielded
+      && !behind
+      && !guardBreak
+      && (this.state === EnemyState.CHASE || this.state === EnemyState.COOLDOWN)
+    );
+    const rawDmg = behind ? amount * 1.6 : amount;
+    const dmg = guarded ? Math.max(1, Math.round(rawDmg * 0.35)) : rawDmg;
 
     this.health -= dmg;
     this.flashT = 0.12;
     this.knockbackDir = { x: kx, z: kz };
-    this.knockbackPower = knockback * (this.isMiniBoss ? 0.2 : this.cfg.knockbackResist);
+    this.knockbackPower = (guarded ? knockback * 0.4 : knockback) * (this.isMiniBoss ? 0.2 : this.cfg.knockbackResist);
+    if (guarded) this.hooks.onGuardDeflect?.(this.position);
 
     if (this.health <= 0) {
       this.dead = true;
@@ -351,6 +362,7 @@ export class Husk {
     const windupLocked = this.state === EnemyState.WINDUP && !poiseFull && !behind;
     if (!strikeLocked && !windupLocked) {
       if (poiseFull || behind) this._poise = 0; // the break consumes the meter
+      this._delayedHeavy = false; // a broken swing never becomes the heavy one
       this._tg?.hide(); // interrupted mid-telegraph — kill the decal too
       this._setState(EnemyState.HIT);
     }
@@ -474,6 +486,7 @@ export class Husk {
         this._windupShort = 0;
         this._windupJitter = 0;
         this._willFeint = false;
+        this._delayedHeavy = false; // a defensive shove is never the delayed heavy
         this._setState(EnemyState.WINDUP);
         this.hooks.onWindup?.();
       }
@@ -862,7 +875,10 @@ export class Husk {
               // telegraph and reset the spacing instead.
               this._commitWait = 0;
               this._willFeint = !this._windupShort && Math.random() < ai.feint;
-              this._windupJitter = (Math.random() - 0.5) * 0.34;
+              this._delayedHeavy = !this._windupShort && !this._willFeint && Math.random() < 0.25;
+              this._windupJitter = this._delayedHeavy
+                ? cfg.windup * 0.45
+                : (Math.random() - 0.5) * 0.34;
               this._setState(EnemyState.WINDUP);
               this.hooks.onWindup?.();
             }
@@ -900,6 +916,7 @@ export class Husk {
         // leaps set _windupShort, so they can never feint away.)
         if (this._willFeint && this.stateT >= cfg.windup * 0.45) {
           this._willFeint = false;
+          this._delayedHeavy = false;
           this._windupShort = 0; // don't carry the roll-punish speed into a later swing
           this._strafeSide *= -1;
           this._tg?.hide();
@@ -953,7 +970,9 @@ export class Husk {
             if (angleDiff > Math.PI) angleDiff = Math.PI * 2 - angleDiff;
             const arcOk = angleDiff < (leap ? leap.arc : 1.0) || dist < 0.8;
             if (arcOk) {
-              const dmg = leap ? leap.damage : (this.isMiniBoss ? 26 : cfg.attackDamage);
+              const baseDmg = leap ? leap.damage : (this.isMiniBoss ? 26 : cfg.attackDamage);
+              const dmg = this._delayedHeavy ? Math.round(baseDmg * 1.2) : baseDmg;
+              this._delayedHeavy = false;
               const res = player.takeDamage(dmg, dirX, dirZ, this.isMiniBoss ? 6.5 : 4.5);
               if (res === 'parry') {
                 // Staggered by player parry!
@@ -1315,6 +1334,7 @@ export class Husk {
     this._commitWait = 0;
     this._cast = false;
     this._leaping = false;
+    this._delayedHeavy = false;
     this._tg?.hide();
     this._setState(EnemyState.IDLE);
   }
@@ -1334,6 +1354,7 @@ export class Husk {
     this._deathT = 0;
     // AI-maneuver flags: a revived husk forgets feints/punish timers.
     this._willFeint = false;
+    this._delayedHeavy = false;
     this._windupShort = 0;
     this._defT = 0;
     this._healRush = false;

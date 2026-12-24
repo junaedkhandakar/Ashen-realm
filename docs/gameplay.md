@@ -71,6 +71,11 @@ like a souls game. The marker survives reloads and respawns.
   for the run. Shards persist in `ashen-realm-progress-v1`.
 - A sip takes 0.55 s: healing in a guardian's face is punished (bosses aggro
   on estus), never free.
+- **Exploration Relics** — three off-road talismans persisted in
+  `Progress.relics`: Poise Talisman `(-116, 72)` (+25 max stamina, +20% stamina
+  regen), Ashen Ring `(118, -76)` (+15 HP per kill), Rune-Seeker Charm
+  `(-148, -158)` (+25% runes). Uncollected Great Runes also throw a faint
+  sky-beacon so off-road exploration has a sightline without a minimap.
 
 ## Checkpoints
 
@@ -101,7 +106,15 @@ checkpoint sits 14 m from the ring):
 - **Jump (`Space`)** — real vertical velocity (8.2 m/s) with gravity; attack
   mid-air for a plunge.
 - **Heavy leaping slam (`Q` / middle click)**.
-- **Lock-on (`Tab`)** with orbit camera and over-the-shoulder framing.
+- **Weapon Art — Ashen Lunge (`Shift + Q`)** — a long flame sweep that cleaves
+  up to 3 foes and breaks a shielded brute's guard.
+- **Shielded brutes** deflect frontal light hits while they are poised (chasing
+  or cooling down) — break through with a heavy, a Weapon Art, a backstab, or
+  by flanking.
+- **Delayed heavies** — roughly one husk swing in four holds its windup longer
+  and hits 20% harder, so a telegraph's length is part of the read.
+- **Lock-on (`Tab`)** with orbit camera and over-the-shoulder framing; the
+  reticle turns red and spins faster while a riposte/backstab opening is live.
 
 ## Rest & progression
 

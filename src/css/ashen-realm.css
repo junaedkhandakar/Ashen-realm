@@ -1037,6 +1037,20 @@
   box-shadow: 0 0 14px rgba(220, 80, 60, 0.7);
 }
 
+/* Phase-2 threshold tick: sits ON the fill/ghost stack, so it needs the
+   top z-index to stay visible while the bar drains past it. */
+.ash-boss-phase-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  z-index: 3;
+  background: rgba(255, 224, 150, 0.55);
+  box-shadow: 0 0 6px rgba(255, 200, 120, 0.45);
+  pointer-events: none;
+}
+
 /* Phase indicator under the bar: label left, hairline rule fills the
    remainder so the block reads as one cinematic unit. */
 .ash-boss-meta {

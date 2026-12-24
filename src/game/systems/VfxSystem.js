@@ -53,9 +53,11 @@ export class VfxSystem {
 
     // Shared materials
     this.matPlayerSlash = mkArcMat(scene, 0x8ec5fc, 0.85);
+    this.matPlayerFlameSlash = mkArcMat(scene, 0xff7b28, 0.92);
     this.matBossSlash = mkArcMat(scene, 0xff6a28, 0.85);
     this.matBossSlashP2 = mkArcMat(scene, 0xff2828, 0.9);
     this.matShockwave = mkArcMat(scene, 0xff9944, 0.8);
+    this.matSlamDecal = mkArcMat(scene, 0xff6020, 0.78);
     this.matImpact = mkArcMat(scene, 0xfff2d8, 1.0);   // white-hot contact flash
     this.matCast = mkArcMat(scene, 0xb14cff, 0.9);     // violet hexer cast flare
 
@@ -67,6 +69,10 @@ export class VfxSystem {
     });
     reticleMat.wireframe = true;
     const reticleInnerMat = unlitMat(scene, { color: 0xffddaa });
+    this._reticleMat = reticleMat;
+    this._reticleInnerMat = reticleInnerMat;
+    this._reticleBaseColor = parseInt(CONFIG.lockOn.reticleColor.slice(1), 16);
+    this._reticleCrit = false;
 
     const diamond = MeshBuilder.CreatePolyhedron('lockOnDiamond', { type: 1, size: 0.24 }, scene);
     diamond.material = reticleMat;
@@ -137,7 +143,8 @@ export class VfxSystem {
 
   spawnSlashArc(pos, facing, kind = 'player_light', phase2 = false) {
     const isPlayer = kind.startsWith('player');
-    const isHeavy = kind === 'player_heavy' || kind === 'plunge';
+    const isFlame = kind === 'player_flame' || kind === 'player_art';
+    const isHeavy = kind === 'player_heavy' || kind === 'plunge' || isFlame;
     const isSpin = kind === 'boss_spin';
     const isSlam = kind === 'boss_slam';
 
@@ -165,9 +172,11 @@ export class VfxSystem {
       pathArray: [innerPts, outerPts],
       sideOrientation: Mesh.DOUBLESIDE,
     }, this.scene);
-    const mat = (isPlayer
-      ? this.matPlayerSlash
-      : (phase2 ? this.matBossSlashP2 : this.matBossSlash)).clone();
+    const mat = (isFlame
+      ? this.matPlayerFlameSlash
+      : isPlayer
+        ? this.matPlayerSlash
+        : (phase2 ? this.matBossSlashP2 : this.matBossSlash)).clone();
     mesh.material = mat;
 
     if (isSlam || isHeavy) {
@@ -217,6 +226,29 @@ export class VfxSystem {
       initialScale: 0.4,
       targetScale: maxRadius,
       type: 'shockwave',
+    });
+  }
+
+  /** Ground-hugging impact crack ring for heavy slams, plunges, and Weapon Art. */
+  spawnSlamDecal(pos, radius = 2.2) {
+    if (!pos) return;
+    const mesh = MeshBuilder.CreateTorus('slamDecal', {
+      diameter: radius * 1.6,
+      thickness: 0.12,
+      tessellation: 20,
+    }, this.scene);
+    const mat = this.matSlamDecal.clone();
+    mesh.material = mat;
+    mesh.scaling.set(1, 0.18, 1);
+    mesh.position.set(pos.x, (pos.y ?? 0) + 0.05, pos.z);
+    this.activeVfx.push({
+      mesh,
+      mat,
+      t: 0,
+      duration: 1.25,
+      initialScale: 0.55,
+      targetScale: 1.15,
+      type: 'decal',
     });
   }
 
@@ -381,25 +413,44 @@ export class VfxSystem {
     this.activeVfx.push({ ps: this._psCast, t: 0, duration: life, type: 'dust' });
   }
 
-  setLockOnTarget(target) {
+  setLockOnTarget(target, critKind = null) {
     if (!target) {
       this.reticleGroup.setEnabled(false);
+      this._reticleCrit = false;
       return;
     }
     this.reticleGroup.setEnabled(true);
     const yOff = target.radius ? target.radius * 2.2 : 1.9;
     this.reticleGroup.position.set(target.position.x, target.position.y + yOff, target.position.z);
+
+    const isCrit = Boolean(critKind);
+    if (isCrit !== this._reticleCrit) {
+      this._reticleCrit = isCrit;
+      const outer = isCrit ? 0xff3b30 : this._reticleBaseColor;
+      const inner = isCrit ? 0xffe066 : 0xffddaa;
+      this._reticleMat.emissiveColor?.set(
+        ((outer >> 16) & 255) / 255,
+        ((outer >> 8) & 255) / 255,
+        (outer & 255) / 255
+      );
+      this._reticleInnerMat.emissiveColor?.set(
+        ((inner >> 16) & 255) / 255,
+        ((inner >> 8) & 255) / 255,
+        (inner & 255) / 255
+      );
+    }
   }
 
   update(dt) {
     if (this.reticleGroup.isEnabled()) {
-      this._reticleRot += dt * 3.2;
+      this._reticleRot += dt * (this._reticleCrit ? 6.4 : 3.2);
       const d = this._reticleDiamond;
       if (d && !d.isDisposed()) {
         d.rotation.y = -this._reticleRot; // Y negates vs Three
         d.rotation.z = Math.sin(this._reticleRot * 2) * 0.2;
       }
-      const s = 1.0 + Math.sin(this._reticleRot * 3) * 0.12;
+      const amp = this._reticleCrit ? 0.24 : 0.12;
+      const s = (this._reticleCrit ? 1.18 : 1.0) + Math.sin(this._reticleRot * 3) * amp;
       this.reticleGroup.scaling.set(s, s, s);
     }
 
@@ -416,6 +467,11 @@ export class VfxSystem {
         const scale = fx.initialScale + (fx.targetScale - fx.initialScale) * Math.sqrt(p);
         fx.mesh.scaling.set(scale, scale, 1);
         fx.mat.alpha = Math.max(0, (1 - p) * 0.8);
+      } else if (fx.type === 'decal') {
+        const e = 1 - (1 - p) * (1 - p);
+        const scale = fx.initialScale + (fx.targetScale - fx.initialScale) * Math.min(1, e * 3.5);
+        fx.mesh.scaling.set(scale, 0.18, scale);
+        fx.mat.alpha = Math.max(0, (1 - p) * 0.78);
       } else if (fx.type === 'flash') {
         // Billboarded contact/cast/death pop: ease-out scale so it snaps
         // open then settles, alpha falls off faster than linear (quadratic
@@ -461,9 +517,11 @@ export class VfxSystem {
     this._psCast.dispose();
     // Shared arc materials (the per-burst clones died with their meshes).
     this.matPlayerSlash.dispose();
+    this.matPlayerFlameSlash.dispose();
     this.matBossSlash.dispose();
     this.matBossSlashP2.dispose();
     this.matShockwave.dispose();
+    this.matSlamDecal.dispose();
     this.matImpact.dispose();
     this.matCast.dispose();
     this.reticleGroup.getChildMeshes().forEach((m) => m.dispose(false, true));

@@ -38,6 +38,7 @@ import {
   HEAVY,
   RUNNING,
   PLUNGE,
+  WEAPON_ART,
   CRIT,
   STAGGER,
   staggerClass,
@@ -353,6 +354,9 @@ export class Player {
     if (isPlunge) {
       def = { ...PLUNGE };
       kindLabel = 'plunge';
+    } else if (kind === 'art') {
+      def = { ...WEAPON_ART };
+      kindLabel = 'art';
     } else if (isHeavy) {
       def = { ...HEAVY };
       def.baseStartup = def.startup; // charge holds AT this windup (see _updateAttack)
@@ -432,7 +436,7 @@ export class Player {
     }
 
     this._setState(PlayerState.ATTACKING);
-    const heavySwing = isHeavy || isPlunge || kindLabel.startsWith('crit');
+    const heavySwing = isHeavy || isPlunge || kind === 'art' || kindLabel.startsWith('crit');
     this.hooks.onSwing?.(heavySwing);
     return true;
   }
@@ -746,7 +750,7 @@ export class Player {
         // while the damage table said cut-cut-thrust — the "my attack
         // animation runs backwards" report.
         this.glb.play(
-          this.attackKind === 'heavy' || this.attackKind === 'plunge' || this.attackKind === 'crit_backstab' ? 'heavy'
+          this.attackKind === 'heavy' || this.attackKind === 'plunge' || this.attackKind === 'art' || this.attackKind === 'crit_backstab' ? 'heavy'
             : this.attackKind === 'combo_2' || this.attackKind === 'crit_riposte' ? 'attack2'
               : this.attackKind === 'combo_1' ? 'attackAlt' : 'attack',
           { once: true, fade: 0.05 }
@@ -879,7 +883,7 @@ export class Player {
     if (!action) return;
 
     // Can't swing or chug from the saddle — attacking/healing dismounts you.
-    if (this.mounted && (action === 'light' || action === 'heavy' || action === 'heal')) {
+    if (this.mounted && (action === 'light' || action === 'heavy' || action === 'art' || action === 'heal')) {
       this.dismount();
       return;
     }
@@ -888,6 +892,8 @@ export class Player {
       this._tryAttack('light', lockTarget, combat);
     } else if (action === 'heavy') {
       this._tryAttack('heavy', lockTarget, combat);
+    } else if (action === 'art') {
+      this._tryAttack('art', lockTarget, combat);
     } else if (action === 'jump') {
       this._tryJump();
     } else if (action === 'dodge') {
@@ -970,9 +976,11 @@ export class Player {
       this.hooks.onSlashVfx?.(
         this.position,
         this.facing,
-        this.attackKind.startsWith('combo') || this.attackKind === 'running'
-          ? 'player_light'
-          : 'player_heavy'
+        this.attackKind === 'art' || this.hasFlameBlade
+          ? 'player_flame'
+          : (this.attackKind.startsWith('combo') || this.attackKind === 'running'
+            ? 'player_light'
+            : 'player_heavy')
       );
     }
 
@@ -1063,7 +1071,11 @@ export class Player {
       }
       damage += this.attackBonus;
 
-      c.target.takeDamage(damage, c.dirX, c.dirZ, def.knockback);
+      const guardBreak = anyCrit
+        || this.attackKind === 'heavy'
+        || this.attackKind === 'art'
+        || this.attackKind === 'plunge';
+      c.target.takeDamage(damage, c.dirX, c.dirZ, def.knockback, guardBreak);
       this._hitTargets.add(c.target);
       landed += 1;
     }
@@ -1073,6 +1085,7 @@ export class Player {
       // pass heavy=true (0.09 s freeze + heavy impact audio/shake).
       const heavyHit = anyCrit
         || this.attackKind === 'heavy'
+        || this.attackKind === 'art'
         || this.attackKind === 'plunge';
       this.hooks.onHitEnemy?.(heavyHit, landed, critKind);
       if (anyCrit) Feel.impact({ trauma: 0.2, fov: 0.05 });
@@ -1205,10 +1218,21 @@ export class Player {
 
   _updateFlash() {
     const flashing = this.flashT > 0;
+    if (this.playerLight) {
+      if (this.hasFlameBlade) {
+        this.playerLight.diffuse = hexToColor3(0xffa24d);
+        this.playerLight.intensity = 4.2;
+      } else {
+        this.playerLight.diffuse = hexToColor3(0xb4d0ff);
+        this.playerLight.intensity = 3.2;
+      }
+    }
     for (const m of this._mats) {
       if (!hasEmissive(m)) continue;
       if (flashing) {
         writeEmissive(m, 0x8a1414, 0.85);
+      } else if (this.hasFlameBlade && /sword|blade|weapon/i.test(m.name || m.b?.name || '')) {
+        writeEmissive(m, 0xe85a18, 0.85);
       } else {
         writeEmissive(m, m.userData.baseEmissive, m.userData.baseEmissiveIntensity);
       }
@@ -1364,7 +1388,30 @@ export class Player {
     const windup = def.startup;
     const activeEnd = def.startup + def.active;
 
-    if (this.attackKind === 'heavy' || this.attackKind === 'plunge' || this.attackKind === 'crit_backstab') {
+    if (this.attackKind === 'art') {
+      // Weapon Art — Ashen Lunge: a low, wide two-handed sweep that rides
+      // the long forward lunge (the body pitches INTO the reach).
+      if (t < windup) {
+        const p = easeOut(t / windup);
+        P.swordArm.rotation.x = 0.15 + 0.5 * p;
+        P.swordArm.rotation.z = 1.15 * p;
+        P.torso.rotation.y = -0.55 * p;
+        this.model.rotation.x = 0.22 * p;
+      } else if (t < activeEnd) {
+        const p = easeInOut((t - windup) / def.active);
+        P.swordArm.rotation.x = 0.65 - 0.5 * p;
+        P.swordArm.rotation.z = 1.15 - 2.3 * p;
+        P.torso.rotation.y = -0.55 + 1.2 * p;
+        this.model.rotation.x = 0.22 - 0.1 * p;
+      } else {
+        const p = easeOut((t - activeEnd) / def.recovery);
+        P.swordArm.rotation.x = 0.15 + 0.0 * p;
+        P.swordArm.rotation.z = -1.15 + 1.15 * p;
+        P.torso.rotation.y = 0.65 - 0.65 * p;
+        this.model.rotation.x = 0.12 - 0.12 * p;
+      }
+      P.shieldArm.rotation.x = -0.5;
+    } else if (this.attackKind === 'heavy' || this.attackKind === 'plunge' || this.attackKind === 'crit_backstab') {
       // Massive Overhead Leaping Chop (backstab reuses it — the big
       // commitment swing from behind reads right for both)
       if (t < windup) {

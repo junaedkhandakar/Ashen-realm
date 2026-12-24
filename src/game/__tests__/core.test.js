@@ -2,7 +2,9 @@ import { describe, it, expect } from 'vitest';
 import { CombatSystem } from '../systems/CombatSystem.js';
 import { resolveCircleColliders, sweepCircle, separateCircles } from '../systems/collision.js';
 import { terrainHeight } from '../systems/terrain.js';
-import { perkTotals, FLASK_SHARDS, BASE } from '../progression/perks.js';
+import { perkTotals, relicTotals, EXPLORATION_RELICS, FLASK_SHARDS, BASE } from '../progression/perks.js';
+import { WEAPON_ART } from '../combat/moves.js';
+import { ARCHETYPES } from '../ai/archetypes.js';
 
 describe('CombatSystem', () => {
   it('sampleMelee returns only the single closest target for light attacks', () => {
@@ -84,5 +86,29 @@ describe('progression perks', () => {
     expect(t.estus).toBe(1);
     expect(FLASK_SHARDS).toHaveLength(2);
     expect(BASE.healCharges).toBe(3);
+  });
+
+  it('defines Weapon Art (Ashen Lunge) and shielded brute archetype', () => {
+    expect(WEAPON_ART.maxTargets).toBe(3);
+    expect(WEAPON_ART.damage).toBeGreaterThan(40);
+    expect(ARCHETYPES.brute.ai.shielded).toBe(true);
+    expect(ARCHETYPES.husk.ai.shielded).toBeUndefined();
+  });
+
+  it('rolls exploration relics into a bonus bag, neutral when none are held', () => {
+    const none = relicTotals([]);
+    expect(none).toEqual({ stamina: 0, regen: 1, healOnKill: 0, runeMult: 1 });
+
+    const all = relicTotals(EXPLORATION_RELICS.map((r) => r.id));
+    expect(all.stamina).toBe(25);
+    expect(all.regen).toBeCloseTo(1.2, 5);
+    expect(all.healOnKill).toBe(15);
+    expect(all.runeMult).toBeCloseTo(1.25, 5);
+  });
+
+  it('ignores unknown relic ids and never double-counts a duplicate', () => {
+    const t = relicTotals(['relic_seeker', 'relic_seeker', 'not_a_relic']);
+    expect(t.runeMult).toBeCloseTo(1.25, 5);
+    expect(t.stamina).toBe(0);
   });
 });

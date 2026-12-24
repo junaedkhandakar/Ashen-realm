@@ -1026,12 +1026,19 @@ export function buildWorld(engine) {
   });
 
   const matStoneDark = standardMat(scene, {
+    map: stoneTex,
+    bump: stoneBump,
     color: STONE_DARK,
     roughness: 0.88,
   });
 
   const matWood = standardMat(scene, { color: WOOD, roughness: 0.88 });
-  const matCastle = standardMat(scene, { color: 0x161e2a, roughness: 0.95 });
+  const matCastle = standardMat(scene, {
+    map: stoneTex,
+    bump: stoneBump,
+    color: 0x161e2a,
+    roughness: 0.92,
+  });
   const matDebris = standardMat(scene, { color: 0x39404f, roughness: 0.55, metalness: 0.5 });
   const matBone = standardMat(scene, { color: 0x767a80, roughness: 0.9 });
 
@@ -1630,6 +1637,40 @@ export function buildWorld(engine) {
     }
 
     braziers.push({ flame, halo, light, baseIntensity: 4.5 });   // matches light.intensity set above
+  });
+
+  /* ---- Ruined Landmark Arches (Phase D sightlines along outer spurs) ---- */
+  const archSites = [
+    [-54, -18, 0.35],
+    [54, -18, -0.35],
+    [-92, -138, 0.7],
+    [92, -138, -0.7],
+  ];
+  const archPillarGeo = box(1.5, 7.2, 1.5);
+  const archLintelGeo = box(9.4, 1.1, 1.7);
+  archSites.forEach(([ax, az, rotY]) => {
+    const c = Math.cos(rotY);
+    const s = Math.sin(rotY);
+    const halfSpan = 3.6;
+    const lx = ax - c * halfSpan;
+    const lz = az + s * halfSpan;
+    const rx = ax + c * halfSpan;
+    const rz = az - s * halfSpan;
+
+    const pL = mkMesh(archPillarGeo, matStone);
+    pL.position.set(lx, 3.6, lz);
+    pL.rotation.y = rotY;
+    colliders.push({ x: lx, z: lz, r: 1.15 });
+
+    const pR = mkMesh(archPillarGeo, matStone);
+    pR.position.set(rx, 3.6, rz);
+    pR.rotation.y = rotY;
+    colliders.push({ x: rx, z: rz, r: 1.15 });
+
+    const lintel = mkMesh(archLintelGeo, matStoneDark);
+    lintel.position.set(ax, 7.3, az);
+    lintel.rotation.y = rotY;
+    lintel.rotation.z = 0.05 * (ax < 0 ? 1 : -1); // slight weathered tilt
   });
 
   /* ---- Outer Perimeter Wall Ring (one south opening) ---- */

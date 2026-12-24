@@ -22,6 +22,7 @@
 const BUFFER_TTL = {
   light: 380,
   heavy: 480,
+  art: 480,
   dodge: 300,
   heal: 900,
   interact: 900,
@@ -111,7 +112,17 @@ export class InputManager {
       // R: realign the camera behind the player (consumed by CameraRig)
       this.realignQueued = true;
     } else if (e.code === 'KeyQ') {
-      this._buffer('heavy');
+      const shifted = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+      if (shifted) {
+        this._shiftDodged = true; // don't fire a dodge on Shift release
+        // A stationary Shift press already queued an instant dodge — that
+        // same chord is the Weapon Art, so drop the pending dodge(s) or the
+        // knight rolls before the art can start.
+        this._buffered = this._buffered.filter((b) => b.type !== 'dodge');
+        this._buffer('art');
+      } else {
+        this._buffer('heavy');
+      }
       e.preventDefault();
     } else if (e.code === 'KeyE') {
       this._buffer('heal');
@@ -176,8 +187,15 @@ export class InputManager {
       // via isGuarding(); the press timestamp recorded there anchors the parry
       // window, so no guard_start/guard_end actions are buffered anymore.
     } else if (e.button === 1) {
-      // Middle Click: Heavy Attack or Lock-on
-      this._buffer('heavy');
+      // Middle Click mirrors Q exactly: plain = heavy, Shift-chord = Weapon Art.
+      const shifted = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+      if (shifted) {
+        this._shiftDodged = true;
+        this._buffered = this._buffered.filter((b) => b.type !== 'dodge');
+        this._buffer('art');
+      } else {
+        this._buffer('heavy');
+      }
       e.preventDefault();
     }
   }

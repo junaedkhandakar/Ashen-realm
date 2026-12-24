@@ -31,6 +31,7 @@ API — there are no audio files.
 | `Shift` hold | Sprint (stamina drain; emptying the bar exhausts you) |
 | `Q` / middle click (tap) | Heavy leaping slam |
 | `Q` / middle click (hold) | **Charge heavy** — waits at the top, up to +75% damage (dodge to feint) |
+| `Shift + Q` | **Weapon Art — Ashen Lunge** (cleaves up to 3 foes, breaks shields) |
 | `Space` | Jump / airborne plunge attack |
 | `Tab` | Lock-on |
 | `R` | Realign camera behind you |

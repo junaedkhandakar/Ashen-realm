@@ -38,6 +38,7 @@ import { Progress } from '../systems/Progress.js';
 import { TutorialSystem } from '../systems/TutorialSystem.js';
 import { AtmosphereSystem } from '../systems/AtmosphereSystem.js';
 import { separateCircles } from '../systems/collision.js';
+import { findCriticalOpening } from '../combat/criticals.js';
 import { CONFIG, PlayerState, EnemyState } from '../config.js';
 
 export class AshenEngine {
@@ -248,11 +249,13 @@ export class AshenEngine {
           this._hitStopT = 0.14;
           const p = this.player;
           if (p) {
-            this.vfx?.spawnImpact({
+            const hitPos = {
               x: p.position.x + Math.sin(p.facing) * 1.3,
               y: p.position.y + 1.15,
               z: p.position.z + Math.cos(p.facing) * 1.3,
-            }, true);
+            };
+            this.vfx?.spawnImpact(hitPos, true);
+            this.vfx?.spawnSlamDecal(hitPos, 2.2);
           }
           return;
         }
@@ -265,11 +268,20 @@ export class AshenEngine {
         // so reach from the swing plane exactly like onSlashVfx does).
         const p = this.player;
         if (p) {
-          this.vfx?.spawnImpact({
+          const hitPos = {
             x: p.position.x + Math.sin(p.facing) * 1.3,
             y: p.position.y + 1.15,
             z: p.position.z + Math.cos(p.facing) * 1.3,
-          }, heavy);
+          };
+          this.vfx?.spawnImpact(hitPos, heavy);
+          if (heavy) {
+            // The Weapon Art sweeps a wider, hotter footprint than a slam.
+            const isArt = p.attackKind === 'art';
+            this.vfx?.spawnSlamDecal(
+              { x: hitPos.x, y: p.position.y, z: hitPos.z },
+              isArt ? 2.8 : 2.0
+            );
+          }
         }
       },
       /* ==== INTEGRATION: guard break — shield crushed, stance lost ==== */
@@ -322,6 +334,7 @@ export class AshenEngine {
         this.audio.enemyDie({ pos: h?.position });
         this.vfx?.spawnDeathAsh(h?.position);
         this._awardRunes(CONFIG.runes.perHusk);
+        this._onKill();
       },
     };
     this._spawnHusks();
@@ -346,6 +359,7 @@ export class AshenEngine {
         this.vfx?.spawnDeathAsh(e?.position ?? this.boss1?.position);
         this.cameraRig?.shake(0.45);
         this._awardRunes(CONFIG.runes.perGuardian);
+        this._onKill();
         this._revealOrb('malikor', 'MALIKOR, THE CORRUPTED VANGUARD', 'The Orb of Withering is revealed');
       },
     };
@@ -368,6 +382,7 @@ export class AshenEngine {
         this.vfx?.spawnDeathAsh(e?.position ?? this.boss2?.position);
         this.cameraRig?.shake(0.45);
         this._awardRunes(CONFIG.runes.perGuardian);
+        this._onKill();
         this._revealOrb('valkyr', 'VALKYR, THE ASHEN WEAVER', 'The Orb of Cinders is revealed');
       },
     };
@@ -395,6 +410,7 @@ export class AshenEngine {
         this.vfx?.spawnDeathAsh(e?.position ?? this.boss?.position);
         Progress.markDefeated('sovereign');   // final boss stays unmade
         this._awardRunes(CONFIG.runes.perSovereign);
+        this._onKill();
         this.hooks.onEvent?.('victory');
       },
     };
@@ -425,6 +441,7 @@ export class AshenEngine {
         this.vfx?.spawnDeathAsh(e?.position ?? this.boss4?.position);
         this.cameraRig?.shake(0.45);
         this._awardRunes(CONFIG.runes.perGuardian);
+        this._onKill();
         this._revealOrb('colossus', colG.title, colG.reward);
       },
     };
@@ -453,6 +470,7 @@ export class AshenEngine {
         this.vfx?.spawnDeathAsh(e?.position ?? this.boss5?.position);
         this.cameraRig?.shake(0.45);
         this._awardRunes(CONFIG.runes.perGuardian);
+        this._onKill();
         this._revealOrb('herald', herG.title, herG.reward);
       },
     };
@@ -1048,8 +1066,20 @@ export class AshenEngine {
       polls getHudState(), so the counter updates without a per-kill toast. */
   _awardRunes(amount) {
     if (!amount) return;
-    Progress.addRunes(amount);
+    // Exploration Relic: Rune-Seeker Charm scales every kill's income.
+    const mult = this.quest?.relicBonus?.runeMult ?? 1;
+    Progress.addRunes(Math.round(amount * mult));
     this.hooks.onEvent?.('runes', { total: Progress.runes });
+  }
+
+  /** Exploration Relic: Ashen Ring heals on every kill (any foe, boss included). */
+  _onKill() {
+    const p = this.player;
+    const heal = this.quest?.relicBonus?.healOnKill ?? 0;
+    // A kill landed by the knight's own swing can never coincide with their
+    // death, but a boss-phase script could — never heal a corpse.
+    if (!p || p.state === PlayerState.DEAD || heal <= 0) return;
+    p.health = Math.min(p.maxHealth, p.health + heal);
   }
 
   /** Rune cost to advance from the current level to the next. */
@@ -1241,6 +1271,7 @@ export class AshenEngine {
           this.audio.enemyDie({ pos: h?.position });
           this.vfx?.spawnDeathAsh(h?.position);
           this._awardRunes(CONFIG.runes.perWarden);
+          this._onKill();
           this._revealOrb(s.guardian, s.bossName, s.reward);
         };
       }
@@ -1249,6 +1280,10 @@ export class AshenEngine {
       // so the closure can read husk.position at fire time.
       hooks.onWindup = () => this.audio.huskWindup({ pos: husk.position });
       hooks.onStrike = () => this.audio.swing(false, { pos: husk.position });
+      hooks.onGuardDeflect = (pos) => {
+        this.audio.block({ pos });
+        this.vfx?.spawnShieldSparks(pos, false);
+      };
       if (s.options?.variant === 'hexer') {
         // ==== AUDIO/VFX WIRING ==== hexer bolt release: violet flare so the
         // cast reads at pack distance (ashen-ai `onCast` was a silent no-op).
@@ -1298,7 +1333,9 @@ export class AshenEngine {
         if (this.lockTarget.dead || d > CONFIG.lockOn.maxRange) {
           this.toggleLockOn();
         } else {
-          this.vfx?.setLockOnTarget(this.lockTarget);
+          const opening = findCriticalOpening(this.player, this.combat);
+          const critKind = opening && opening.target === this.lockTarget ? opening.kind : null;
+          this.vfx?.setLockOnTarget(this.lockTarget, critKind);
         }
       } else {
         this.vfx?.setLockOnTarget(null);
@@ -1605,6 +1642,10 @@ export class AshenEngine {
       health: engaged.health,
       maxHealth: engaged.maxHealth,
       phase: engaged.phase,
+      // Where phase 2 actually triggers for THIS boss — the Sovereign and
+      // Herald turn at 50%, the Colossus at 45%. The HUD draws its phase
+      // tick from this instead of assuming 50%.
+      phase2At: engaged.cfg?.phase2HealthFactor ?? 0.5,
       active: true,
     };
   }

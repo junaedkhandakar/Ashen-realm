@@ -98,3 +98,54 @@ export function perkTotals(orbIds) {
   }
   return t;
 }
+
+/* ============================================================
+   EXPLORATION RELICS — 3 off-road talismans rewarding exploration
+   beyond the main pilgrim spine. Persisted in Progress.relics.
+   ============================================================ */
+export const EXPLORATION_RELICS = [
+  {
+    id: 'relic_poise',
+    name: 'Poise Talisman',
+    x: -116, z: 72,
+    color: 0x6ee7b7,
+    stamina: 25,
+    regen: 1.2,
+    perk: '+25 Max Stamina & +20% Stamina Regen',
+  },
+  {
+    id: 'relic_ashen',
+    name: 'Ashen Ring',
+    x: 118, z: -76,
+    color: 0xfb7185,
+    healOnKill: 15,
+    perk: '+15 HP on every kill',
+  },
+  {
+    id: 'relic_seeker',
+    name: 'Rune-Seeker Charm',
+    x: -148, z: -158,
+    color: 0x93c5fd,
+    runeMult: 1.25,
+    perk: '+25% Runes from all foes',
+  },
+];
+
+/**
+ * Roll collected exploration relics into one bonus bag.
+ * Ids are de-duplicated FIRST: Progress.collectRelic never stores a
+ * duplicate, but a hand-edited or migrated save could — and a relic that
+ * counted twice would silently double its multiplier.
+ */
+export function relicTotals(relicIds = []) {
+  const t = { stamina: 0, regen: 1, healOnKill: 0, runeMult: 1 };
+  for (const id of new Set(relicIds)) {
+    const r = EXPLORATION_RELICS.find((x) => x.id === id);
+    if (!r) continue;
+    t.stamina += r.stamina || 0;
+    t.regen *= r.regen || 1;
+    t.healOnKill += r.healOnKill || 0;
+    t.runeMult *= r.runeMult || 1;
+  }
+  return t;
+}

@@ -67,6 +67,11 @@ const DEFAULT_SETTINGS = {
   sensitivity: 1.0,
   invertY: false,
   quality: 'high',
+  // Auto graphics: the engine lowers render scale, then the quality tier,
+  // when the frame rate stays under target. Picking a tier by hand turns
+  // it off (the engine reports that back through the 'graphicsSettings'
+  // event).
+  autoGraphics: true,
 };
 
 // Graphics tiers exposed in Settings, cheapest first.
@@ -93,6 +98,7 @@ function loadSettings() {
         sensitivity: clampNum(m.sensitivity, 0.3, 2.5, DEFAULT_SETTINGS.sensitivity),
         invertY: Boolean(m.invertY),
         quality: QUALITY_TIERS.includes(m.quality) ? m.quality : DEFAULT_SETTINGS.quality,
+        autoGraphics: m.autoGraphics === undefined ? DEFAULT_SETTINGS.autoGraphics : Boolean(m.autoGraphics),
       };
     }
   } catch (e) { /* corrupted prefs — fall through */ }
@@ -290,6 +296,17 @@ const AshenRealm = ({ onLeave }) => {
         setScreenBoth('bonfire');
         engineRef.current?.pause();
         engineRef.current?.input?.releasePointerLock();
+      } else if (name === 'graphicsSettings') {
+        // The engine changed graphics settings itself: the governor stepped
+        // the tier down, or a manual pick switched auto graphics off.
+        // Mirror what it actually runs with and say so.
+        setSettings((prev) => ({ ...prev, quality: data.quality, autoGraphics: data.autoGraphics }));
+        if (data.reason === 'auto') {
+          const label = data.quality.charAt(0).toUpperCase() + data.quality.slice(1);
+          setToast(`Graphics lowered to ${label} — change in Settings`);
+          if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+          toastTimerRef.current = setTimeout(() => setToast(''), 6000);
+        }
       } else if (name === 'victory') {
         engineRef.current?.input?.releasePointerLock();
         setVictoryStats(runSnapshot()); // victory screen run stats
@@ -306,7 +323,9 @@ const AshenRealm = ({ onLeave }) => {
       .init((p) => setProgress(p))
       .then(() => {
         if (cancelled) return;
-        engine.updateSettings(loadSettings());
+        // Saved settings at start-up: hydrate, so a persisted tier does not
+        // count as a fresh manual pick (which would switch auto off).
+        engine.updateSettings(loadSettings(), { hydrate: true });
         engine.start();
         // Held upright from the first frame: freeze behind the blocker.
         if (blockedRef.current) engine.pause();

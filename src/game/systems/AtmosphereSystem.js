@@ -22,25 +22,7 @@
 
 import { ParticleSystem, Vector3 } from '@babylonjs/core';
 import { CONFIG } from '../config.js';
-import { canvasTexture, color4FromHex } from '../core/babylonKit.js';
-
-/** Soft radial mote sprite (procedural only) — tinted per layer by
- *  color1/color2, so one canvas shape serves ash, embers and mist. */
-function makeMoteTexture(name) {
-  const canvas = document.createElement('canvas');
-  canvas.width = 32;
-  canvas.height = 32;
-  const ctx = canvas.getContext('2d');
-  const g = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
-  g.addColorStop(0, 'rgba(255,255,255,1)');
-  g.addColorStop(0.5, 'rgba(255,255,255,0.5)');
-  g.addColorStop(1, 'rgba(255,255,255,0)');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 32, 32);
-  const tex = canvasTexture(canvas, { alpha: true });
-  tex.name = name;
-  return tex;
-}
+import { color4FromHex, sharedDotTexture } from '../core/babylonKit.js';
 
 const prefersReducedMotion = () =>
   typeof window !== 'undefined' &&
@@ -75,8 +57,12 @@ export class AtmosphereSystem {
     this._layers = [];
 
     /* ---- Layer 1: falling ash motes (original behaviour, retuned) ---- */
+    // All three layers share ONE cached soft-dot sprite (sharedDotTexture):
+    // they used to paint an identical 32px radial gradient three times, each
+    // with its own GPU upload and mip chain.
+    const moteTex = sharedDotTexture(32);
     const ash = new ParticleSystem('ashMotes', ashCount, scene);
-    ash.particleTexture = makeMoteTexture('ashMotes_tex');
+    ash.particleTexture = moteTex;
     const B = cfg.boxRadius;
     ash.minEmitBox = new Vector3(-B, 1.2, -B);
     ash.maxEmitBox = new Vector3(B, cfg.height, B);
@@ -104,7 +90,7 @@ export class AtmosphereSystem {
        the player walks THROUGH them instead of under them. */
     if (emberCount > 0) {
       const embers = new ParticleSystem('risingEmbers', emberCount, scene);
-      embers.particleTexture = makeMoteTexture('risingEmbers_tex');
+      embers.particleTexture = moteTex;
       embers.blendMode = ParticleSystem.BLENDMODE_ADD;
       const EB = B * 0.75;
       embers.minEmitBox = new Vector3(-EB, 0.1, -EB);
@@ -136,7 +122,7 @@ export class AtmosphereSystem {
        drifting a fraction of a metre per second. */
     if (mistCount > 0) {
       const mist = new ParticleSystem('groundMist', mistCount, scene);
-      mist.particleTexture = makeMoteTexture('groundMist_tex');
+      mist.particleTexture = moteTex;
       const MB = B * 1.1;
       mist.minEmitBox = new Vector3(-MB, 0.05, -MB);
       mist.maxEmitBox = new Vector3(MB, 2.6, MB);
@@ -173,10 +159,10 @@ export class AtmosphereSystem {
   }
 
   dispose() {
-    // Each layer owns its own sprite texture; ParticleSystem.dispose()
-    // releases it, and scene.dispose() is a harmless second pass.
+    // The sprite is SHARED with the VFX bursts and bonfires
+    // (babylonKit.sharedDotTexture), so dispose(false) keeps it alive.
     for (let i = 0; i < this._layers.length; i += 1) {
-      this._layers[i].dispose();
+      this._layers[i].dispose(false);
     }
     this._layers = [];
     this._ps = null;

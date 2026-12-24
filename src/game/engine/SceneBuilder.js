@@ -287,7 +287,11 @@ function fillInstances(mesh, spots, _dummy, opts = {}) {
   // First spot drives the source mesh; the rest become instances.
   if (!spots.length) { mesh.setEnabled(false); return; }
   mesh.setEnabled(true);
-  mesh.alwaysSelectAsActiveMesh = true;
+  // NO alwaysSelectAsActiveMesh anywhere here: every InstancedMesh owns a
+  // world-space bounding box derived from its source, so Babylon culls the
+  // off-screen ones one by one. The flag used to force the whole 660 m
+  // scatter into the render list every frame. World matrices are frozen
+  // below, so the boxes are computed once and never re-synced.
   for (let i = 0; i < spots.length; i += 1) {
     const inst = i === 0 ? mesh : mesh.createInstance('pi' + i);
     const p = spots[i];
@@ -296,8 +300,8 @@ function fillInstances(mesh, spots, _dummy, opts = {}) {
     const j = scaleJitter ? rand(1 - scaleJitter, 1 + scaleJitter) : 1;
     inst.scaling.set(scale[0] * j, scale[1] * j, scale[2] * j);
     inst.isPickable = false;
-    inst.alwaysSelectAsActiveMesh = true;
     inst.freezeWorldMatrix();   // scatter never moves — skip per-frame matrix recompute
+    inst.doNotSyncBoundingInfo = true;   // and the box can never change either
   }
 }
 
@@ -1811,11 +1815,11 @@ export function buildWorld(engine) {
       inst.rotation.set(rand(0, 3), rand(0, 3), rand(0, 3));
       inst.scaling.set(s, s * rand(0.7, 1.1), s);
       inst.isPickable = false;   // decorative only — instanced raycasts cost
-      inst.alwaysSelectAsActiveMesh = true;
       inst.freezeWorldMatrix();  // rubble never moves — skip per-frame matrix recompute
+      inst.doNotSyncBoundingInfo = true;
     });
     rubbleGeo.isPickable = false;
-    rubbleGeo.alwaysSelectAsActiveMesh = true;
+    // Culled per instance (see fillInstances) — no alwaysSelectAsActiveMesh.
     rubbleGeo.material = matStoneDark;
   }
 
@@ -1828,7 +1832,8 @@ export function buildWorld(engine) {
     roughness: 1.0,
     metalness: 0.0,
   });
-  const tuftGeo = createGrassTuftGeometry(scene, 3);
+  // One tuft geometry per propChunkSize cell is built further down; there is
+  // no map-wide source mesh (it would have been drawn every frame anyway).
 
   // Keep tufts off the roads, spawn yard, rune plaza, arenas and fires.
   const tuftBanned = (x, z) => {
@@ -1878,30 +1883,53 @@ export function buildWorld(engine) {
 
   if (tuftSpots.length > 0) {
     // Thin instances: per-instance transform AND per-instance colour, all in
-    // ONE draw call (Babylon's instanced meshes share a single material, so
-    // the ashen tint variation needs the thin-instance colour buffer).
-    tuftGeo.material = grassTuftMat;
-    const n = tuftSpots.length;
-    const mats = new Float32Array(n * 16);
-    const cols = new Float32Array(n * 4);
+    // ONE draw call per cell (Babylon's instanced meshes share a single
+    // material, so the ashen tint variation needs the thin-instance colour
+    // buffer).
+    //
+    // The field is split into square cells of CONFIG.render.propChunkSize.
+    // One mesh spanning the whole 660 m map would have a bounding box that
+    // is always in the frustum, so every blade would be transformed and
+    // submitted every frame; per-cell meshes are frustum-culled as whole
+    // batches, which is where most of the grass cost disappears. Thin
+    // instances have no per-instance bounding boxes, so the cell box is
+    // rebuilt from the instance matrices instead.
+    const cell = CONFIG.render.propChunkSize;
+    const cells = new Map();
+    for (const p of tuftSpots) {
+      const key = `${Math.floor(p.x / cell)}:${Math.floor(p.z / cell)}`;
+      let bucket = cells.get(key);
+      if (!bucket) { bucket = []; cells.set(key, bucket); }
+      bucket.push(p);
+    }
+
     const m = Matrix.Identity();
     const tint = new Color3();
-    tuftSpots.forEach((p, i) => {
-      Matrix.ComposeToRef(
-        new Vector3(rand(0.4, 0.8), rand(0.35, 0.62), rand(0.4, 0.8)),
-        Quaternion.RotationAxis(Vector3.Up(), rand(0, Math.PI * 2)),
-        new Vector3(p.x, terrainHeight(p.x, p.z), p.z),
-        m
-      );
-      m.copyToArray(mats, i * 16);
-      // Per-instance ashen mossy variation — dead greens through sickly browns
-      tint.copyFrom(hslColor3(rand(78, 118) / 360, rand(0.1, 0.28), rand(0.32, 0.62)));
-      cols[i * 4] = tint.r; cols[i * 4 + 1] = tint.g; cols[i * 4 + 2] = tint.b; cols[i * 4 + 3] = 1;
-    });
-    tuftGeo.thinInstanceSetBuffer('matrix', mats, 16, true);
-    tuftGeo.thinInstanceSetBuffer('color', cols, 4, true);   // auto-enables INSTANCESCOLOR on the material
-    tuftGeo.isPickable = false;               // decorative only — raycasts cost
-    tuftGeo.alwaysSelectAsActiveMesh = true;
+    for (const spots of cells.values()) {
+      const geo = createGrassTuftGeometry(scene, 3);
+      geo.material = grassTuftMat;
+      const n = spots.length;
+      const mats = new Float32Array(n * 16);
+      const cols = new Float32Array(n * 4);
+      spots.forEach((p, i) => {
+        Matrix.ComposeToRef(
+          new Vector3(rand(0.4, 0.8), rand(0.35, 0.62), rand(0.4, 0.8)),
+          Quaternion.RotationAxis(Vector3.Up(), rand(0, Math.PI * 2)),
+          new Vector3(p.x, terrainHeight(p.x, p.z), p.z),
+          m
+        );
+        m.copyToArray(mats, i * 16);
+        // Per-instance ashen mossy variation — dead greens through sickly browns
+        tint.copyFrom(hslColor3(rand(78, 118) / 360, rand(0.1, 0.28), rand(0.32, 0.62)));
+        cols[i * 4] = tint.r; cols[i * 4 + 1] = tint.g; cols[i * 4 + 2] = tint.b; cols[i * 4 + 3] = 1;
+      });
+      geo.thinInstanceSetBuffer('matrix', mats, 16, true);
+      geo.thinInstanceSetBuffer('color', cols, 4, true);   // auto-enables INSTANCESCOLOR on the material
+      geo.thinInstanceRefreshBoundingInfo(true);           // box = this cell only
+      geo.isPickable = false;                              // decorative only — raycasts cost
+      geo.freezeWorldMatrix();
+      geo.doNotSyncBoundingInfo = true;
+    }
   }
 
   /* ---- Gnarled Dead Trees (F2: 10 → 26, ONE instanced draw call) ---- */
@@ -2369,30 +2397,58 @@ export function buildWorld(engine) {
     setEmissive(runeMat, RUNE, 0.55 + Math.sin(elapsed * 1.5) * 0.18);
     runeLight.intensity = 3.4 + Math.sin(elapsed * 1.5) * 0.8;   // Babylon scale (Three had 16)
 
+    /* ---- Distance gating (graphics performance pass) ----
+       A fire past fireActiveDistance is a sub-pixel smudge behind fog:
+       skip its flame/halo transform writes and scale its light to zero
+       (intensity only — see the `fires` note). Fires re-enter at a
+       slightly larger radius so a player standing on the boundary never
+       sees them toggle. */
+    const gate = CONFIG.render.fireActiveDistance;
+    const gateOn2 = (gate * 1.12) * (gate * 1.12);
+    const gateOff2 = gate * gate;
+    for (let i = 0; i < fires.length; i += 1) {
+      const f = fires[i];
+      if (playerPos) {
+        const dx = f.x - playerPos.x;
+        const dz = f.z - playerPos.z;
+        const d2 = dx * dx + dz * dz;
+        if (f.active === undefined) f.active = d2 < gateOn2;
+        else if (f.active && d2 > gateOff2) f.active = false;
+        else if (!f.active && d2 < gateOn2) f.active = true;
+      } else if (f.active === undefined) {
+        f.active = true;
+      }
+      f.fade = f.active ? Math.min(1, (f.fade ?? 1) + dt * 2) : Math.max(0, (f.fade ?? 1) - dt * 2);
+    }
+
     // Indexed loops, not forEach: this runs every frame and must not
     // allocate a closure per iteration.
     for (let i = 0; i < braziers.length; i += 1) {
       const b = braziers[i];
+      const g = fires[i].fade;
+      if (g <= 0) continue;                       // out of range — no transform writes
       const flicker = Math.sin(elapsed * 12 + i * 2) * 0.18 + Math.sin(elapsed * 27 + i) * 0.08;
       b.flame.scaling.set(1 + flicker * 0.5, 1 + flicker, 1 + flicker * 0.5);
       if (b.halo) {
-        const hs = 1 + flicker * 0.3;
+        const hs = (1 + flicker * 0.3) * g;
         b.halo.scaling.set(hs, hs, hs);   // glow breathes with the flame
       }
-      if (b.light) b.light.intensity = b.baseIntensity * (1 + flicker * 0.35);
+      if (b.light) b.light.intensity = b.baseIntensity * (1 + flicker * 0.35) * g;
     }
 
     // Guardian-arena braziers flicker in the same rhythm (flame-only corners
     // carry no light to animate — their halo is what sells the fire).
     for (let i = 0; i < arenaFires.length; i += 1) {
       const b = arenaFires[i];
+      const g = fires[braziers.length + i].fade;
+      if (g <= 0) continue;
       const flicker = Math.sin(elapsed * 11 + i * 1.7) * 0.2 + Math.sin(elapsed * 23 + i) * 0.08;
       b.flame.scaling.set(1 + flicker * 0.5, 1 + flicker, 1 + flicker * 0.5);
       if (b.halo) {
-        const hs = 1 + flicker * 0.3;
+        const hs = (1 + flicker * 0.3) * g;
         b.halo.scaling.set(hs, hs, hs);
       }
-      if (b.light) b.light.intensity = b.baseIntensity * (1 + flicker * 0.4);
+      if (b.light) b.light.intensity = b.baseIntensity * (1 + flicker * 0.4) * g;
     }
 
     // War standards ripple faintly in the midnight air.
@@ -2429,6 +2485,10 @@ export function buildWorld(engine) {
      freezing those would freeze the motion too. Material-only animation
      (runes, star alpha) is safe to freeze. */
   const animatedMeshes = new Set();
+  // Materials whose COLOUR or ALPHA is animated per frame (stars twinkle,
+  // runes pulse). A frozen material stops re-uploading its uniforms, so
+  // these must never be frozen — everything else is handed to Engine.
+  const animatedMaterials = new Set([starMat, faintStarMat, runeMat]);
   for (let i = 0; i < braziers.length; i += 1) {
     animatedMeshes.add(braziers[i].flame);
     if (braziers[i].halo) animatedMeshes.add(braziers[i].halo);   // billboard must not freeze
@@ -2440,11 +2500,48 @@ export function buildWorld(engine) {
   for (let i = 0; i < arenaStandards.length; i += 1) animatedMeshes.add(arenaStandards[i].banner);
   for (const m of staticMeshes) {
     m.position.y += terrainHeight(m.position.x, m.position.z);
-    if (!animatedMeshes.has(m)) m.freezeWorldMatrix();
+    if (!animatedMeshes.has(m)) {
+      m.freezeWorldMatrix();
+      // The transform can no longer change, so its bounding box cannot
+      // either — skip the per-frame bounds re-sync. freezeWorldMatrix()
+      // computed the world matrix first, so the box is current.
+      m.doNotSyncBoundingInfo = true;
+    }
   }
   // The flat ground plane is static too — freeze it (saves its bounds recompute).
   const groundMesh = scene.getMeshByName('ground');
-  if (groundMesh) groundMesh.freezeWorldMatrix();
+  if (groundMesh) {
+    groundMesh.freezeWorldMatrix();
+    groundMesh.doNotSyncBoundingInfo = true;
+  }
+
+  /* ---- Static material list (graphics performance pass) ----
+     Every material in the scene that is never edited per frame, handed to
+     Engine so it can freeze() them AFTER the light/shadow set is final
+     (and thaw them for a few frames whenever a light toggles). Animated
+     ones are excluded above; entity materials are never listed because
+     hit-flash and death-fade rewrite their colours. */
+  const staticMaterials = [];
+  for (const mat of scene.materials) {
+    if (animatedMaterials.has(mat)) continue;
+    if (mat.name === 'starMat' || mat.name === 'faintStarMat') continue;
+    staticMaterials.push(mat);
+  }
+
+  /* ---- Distance-gated fire set ----
+     Every flame/halo/light pair in the world, so Engine can skip the
+     animation and dim the light of fires the player cannot see. Lights are
+     gated by INTENSITY, never setEnabled(): toggling a light re-sorts the
+     mesh light lists and marks every shader's defines dirty. */
+  const fires = [];
+  for (let i = 0; i < braziers.length; i += 1) {
+    const b = braziers[i];
+    fires.push({ x: b.flame.position.x, z: b.flame.position.z, flame: b.flame, halo: b.halo, light: b.light });
+  }
+  for (let i = 0; i < arenaFires.length; i += 1) {
+    const b = arenaFires[i];
+    fires.push({ x: b.flame.position.x, z: b.flame.position.z, flame: b.flame, halo: b.halo, light: b.light });
+  }
 
   /* ---- Audio emitter anchors (docs/INTEGRATION.md hand-off) ----
      The world OWNS these coordinates (the AudioManager's default table
@@ -2474,5 +2571,5 @@ export function buildWorld(engine) {
     id: 'foggate', x: 0, y: 2.6, z: CONFIG.boss.sanctumGateZ, kind: 'fog', gain: 1,
   });
 
-  return { scene, obstacles, colliders, updateAmbience, audioEmitters };
+  return { scene, obstacles, colliders, updateAmbience, audioEmitters, staticMaterials, fires };
 }

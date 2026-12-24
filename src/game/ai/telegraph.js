@@ -21,6 +21,15 @@
    lazily-created mesh per kind + one shared material; everything
    is disposed from the entity's dispose(). Caller drives progress
    each frame from its windup timer and hides on RECOVER.
+
+   PERFORMANCE (graphics pass): the per-frame rewrite used to build a
+   fresh Float32Array (and, for the wedge/circle, a fresh index array)
+   every single frame of every windup. Those buffers are now allocated
+   once per mesh and rewritten in place, the index arrays are built once
+   and shared, and the colour ramp reuses a scratch Color3 instead of
+   allocating one per frame. Bounds are refreshed from the rewritten
+   vertices so the decal stays frustum-culled correctly instead of
+   opting out of culling entirely.
    ============================================================ */
 
 import { Mesh, VertexData, Color3 } from '@babylonjs/core';
@@ -39,8 +48,10 @@ export class Telegraph {
     this.scene = scene;
     this.name = name;
     this._meshes = {};    // kind → Mesh (lazy)
+    this._buffers = {};   // kind → Float32Array of positions (reused)
     this._mat = null;     // shared material (only one decal visible at a time)
     this._kind = null;
+    this._tint = new Color3(1, 1, 1); // scratch for the colour ramp
     this.visible = false;
   }
 
@@ -69,9 +80,10 @@ export class Telegraph {
       vd.applyToMesh(m, true); // updatable — positions rewritten per frame
       m.material = this._material();
       m.isPickable = false;
-      m.alwaysSelectAsActiveMesh = true; // tiny decals never get frustum-culled mid-lunge
       m.setEnabled(false);
       this._meshes[kind] = m;
+      // The rewrite buffer is allocated once and reused every frame.
+      this._buffers[kind] = new Float32Array(vertCount * 3);
     }
     return m;
   }
@@ -94,7 +106,8 @@ export class Telegraph {
     const g = AMBER.g + (RED.g - AMBER.g) * t;
     const b = AMBER.b + (RED.b - AMBER.b) * t;
     // Unlit → emissive IS the visible color; ramp alpha for readability.
-    mat.emissiveColor = new Color3(r, g, b).scale(1 + pulse * 0.6);
+    // Scratch Color3 mutated in place — this runs every windup frame.
+    mat.emissiveColor = this._tint.set(r, g, b).scaleInPlace(1 + pulse * 0.6);
     mat.alpha = 0.26 + 0.16 * t + pulse * 0.1;
   }
 
@@ -118,10 +131,8 @@ export class Telegraph {
   showWedge(x, z, facing, range, halfArc, p, pulse = 0) {
     const segs = WEDGE_SEGS;
     const vertCount = segs + 2; // centre + arc strip
-    const indices = [];
-    for (let i = 0; i < segs; i += 1) indices.push(0, i + 1, i + 2);
-    const mesh = this._mesh('wedge', vertCount, indices);
-    const pos = new Float32Array(vertCount * 3);
+    const mesh = this._mesh('wedge', vertCount, wedgeIndices());
+    const pos = this._buffers.wedge;
     const t = Math.min(1, Math.max(0, p));
     // Sweep from the LEFT edge (facing − halfArc) toward the right; the
     // unfilled remainder collapses onto the leading edge (degenerate
@@ -137,6 +148,7 @@ export class Telegraph {
       pos[o] = px; pos[o + 1] = 0; pos[o + 2] = pz;
     }
     mesh.updateVerticesData('position', pos);
+    mesh.refreshBoundingInfo(); // bounds follow the rewritten shape
     mesh.rotation.set(0, facing, 0); // ONLY yaw — see file header
     this._activate('wedge', mesh, x, z);
     this._paint(t, pulse);
@@ -147,17 +159,18 @@ export class Telegraph {
    * facing as p advances (lunge/leap paths, bolt channels).
    */
   showStrip(x, z, facing, range, width, p, pulse = 0) {
-    const mesh = this._mesh('strip', 4, [0, 1, 2, 0, 2, 3]);
+    const mesh = this._mesh('strip', 4, STRIP_INDICES);
     const t = Math.min(1, Math.max(0, p));
     const len = range * t;
     const hw = width * 0.5;
-    const pos = new Float32Array(12);
+    const pos = this._buffers.strip;
     // Quad: two near verts (z=0), two far (z=len) — local +Z = facing
     pos[0] = -hw; pos[1] = 0; pos[2] = 0;
     pos[3] = hw; pos[4] = 0; pos[5] = 0;
     pos[6] = hw; pos[7] = 0; pos[8] = len;
     pos[9] = -hw; pos[10] = 0; pos[11] = len;
     mesh.updateVerticesData('position', pos);
+    mesh.refreshBoundingInfo();
     mesh.rotation.set(0, facing, 0);
     this._activate('strip', mesh, x, z);
     this._paint(t, pulse);
@@ -171,12 +184,10 @@ export class Telegraph {
   showCircle(x, z, r, p, pulse = 0) {
     const segs = CIRCLE_SEGS;
     const vertCount = segs + 2;
-    const indices = [];
-    for (let i = 0; i < segs; i += 1) indices.push(0, i + 1, i + 2);
-    const mesh = this._mesh('circle', vertCount, indices);
+    const mesh = this._mesh('circle', vertCount, circleIndices());
     const t = Math.min(1, Math.max(0, p));
     const rad = r * (0.35 + 0.65 * t); // pops outward as it fills
-    const pos = new Float32Array(vertCount * 3);
+    const pos = this._buffers.circle;
     pos[0] = 0; pos[1] = 0; pos[2] = 0;
     for (let i = 0; i <= segs; i += 1) {
       const a = (i / segs) * Math.PI * 2;
@@ -186,6 +197,7 @@ export class Telegraph {
       pos[o + 2] = Math.cos(a) * rad;
     }
     mesh.updateVerticesData('position', pos);
+    mesh.refreshBoundingInfo();
     mesh.rotation.set(0, 0, 0);
     this._activate('circle', mesh, x, z);
     this._paint(t, pulse);
@@ -198,11 +210,32 @@ export class Telegraph {
       this._meshes[kind].dispose(false, false); // keep shared material for _mat
     }
     this._meshes = {};
+    this._buffers = {};
     if (this._mat) {
       this._mat.dispose();
       this._mat = null;
     }
   }
+}
+
+/* Index buffers are constant per shape — built once, shared by every
+   Telegraph in the process (a Mesh copies them at applyToMesh time). */
+const STRIP_INDICES = [0, 1, 2, 0, 2, 3];
+let _wedgeIndices = null;
+let _circleIndices = null;
+function wedgeIndices() {
+  if (!_wedgeIndices) {
+    _wedgeIndices = [];
+    for (let i = 0; i < WEDGE_SEGS; i += 1) _wedgeIndices.push(0, i + 1, i + 2);
+  }
+  return _wedgeIndices;
+}
+function circleIndices() {
+  if (!_circleIndices) {
+    _circleIndices = [];
+    for (let i = 0; i < CIRCLE_SEGS; i += 1) _circleIndices.push(0, i + 1, i + 2);
+  }
+  return _circleIndices;
 }
 
 /** Fill a normal triple with +Y (flat decal). */

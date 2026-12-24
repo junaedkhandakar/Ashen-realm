@@ -900,27 +900,38 @@ export class Boss {
     // spawn point (x, 1.6, z); direction1/2 cover the old random
     // (±3.5, 2..7, ±3.5) velocities; gravity = the old `vel.y -= 9*dt`;
     // colorDead alpha 0 fades embers like the old material.opacity.
-    const ps = new ParticleSystem('boss_ember_burst', count, this.scene);
-    ps.particleTexture = glowDotTexture(16);
-    ps.color1 = color4FromHex(0xff8a30, 1); // was PointsMaterial color 0xff8a30
-    ps.color2 = color4FromHex(0xff8a30, 1);
-    ps.colorDead = color4FromHex(0xff8a30, 0);
-    ps.minSize = 0.1;
-    ps.maxSize = 0.2; // was fixed size 0.15
-    ps.minLifeTime = 2.2; // linear alpha fade ≈ 1 - t/2.2 (old opacity ramp)
-    ps.maxLifeTime = 2.2;
-    ps.minEmitBox = new Vector3(-0.02, -0.02, -0.02);
-    ps.maxEmitBox = new Vector3(0.02, 0.02, 0.02);
-    ps.direction1 = new Vector3(-3.5, 2, -3.5);
-    ps.direction2 = new Vector3(3.5, 7, 3.5);
-    ps.minEmitPower = 1;
-    ps.maxEmitPower = 1;
-    ps.gravity = new Vector3(0, -9, 0); // falling embers
-    ps.blendMode = ParticleSystem.BLENDMODE_ADD;
-    ps.emitRate = 0; // burst-only
+    //
+    // POOLED: the system is built once and replayed on every death
+    // (reset + manualEmitCount + start). It used to allocate a system per
+    // death — and its dispose() freed the SHARED dot sprite with it.
+    if (!this._burst) {
+      const ps = new ParticleSystem('boss_ember_burst', count, this.scene);
+      ps.particleTexture = glowDotTexture(16);
+      ps.color1 = color4FromHex(0xff8a30, 1); // was PointsMaterial color 0xff8a30
+      ps.color2 = color4FromHex(0xff8a30, 1);
+      ps.colorDead = color4FromHex(0xff8a30, 0);
+      ps.minSize = 0.1;
+      ps.maxSize = 0.2; // was fixed size 0.15
+      ps.minLifeTime = 2.2; // linear alpha fade ≈ 1 - t/2.2 (old opacity ramp)
+      ps.maxLifeTime = 2.2;
+      ps.minEmitBox = new Vector3(-0.02, -0.02, -0.02);
+      ps.maxEmitBox = new Vector3(0.02, 0.02, 0.02);
+      ps.direction1 = new Vector3(-3.5, 2, -3.5);
+      ps.direction2 = new Vector3(3.5, 7, 3.5);
+      ps.minEmitPower = 1;
+      ps.maxEmitPower = 1;
+      ps.gravity = new Vector3(0, -9, 0); // falling embers
+      ps.blendMode = ParticleSystem.BLENDMODE_ADD;
+      ps.emitRate = 0; // burst-only
+      ps.disposeOnStop = false; // pooled — reused on the next death
+      this._burstEmitter = new Vector3(0, 1.6, 0);
+      ps.emitter = this._burstEmitter;
+      this._burst = ps;
+    }
+    const ps = this._burst;
+    ps.reset();
+    this._burstEmitter.set(this.position.x, 1.6, this.position.z);
     ps.manualEmitCount = count; // one-shot burst on start() (emitRate stays 0)
-    ps.emitter = new Vector3(this.position.x, 1.6, this.position.z);
-    this._burst = ps;
     this._burstT = 0;
     ps.start();
   }
@@ -1169,8 +1180,9 @@ export class Boss {
     this.model.rotation.set(0, this.facing - Math.PI, 0);
     this.model.position.set(this.position.x, 0, this.position.z);
     if (this._burst) {
-      this._burst.dispose();
-      this._burst = null;
+      // Pooled: just stop it (the shared sprite must survive).
+      this._burst.stop();
+      this._burst.reset();
     }
     for (const m of this._mats) {
       m.opacity = m.userData.baseOpacity;
@@ -1202,7 +1214,9 @@ export class Boss {
     this.shadow.material.dispose();
     this.shadow.dispose();
     if (this._burst) {
-      this._burst.dispose();
+      // dispose(false): the dot sprite is shared with the VFX bursts.
+      this._burst.dispose(false);
+      this._burst = null;
     }
   }
 }

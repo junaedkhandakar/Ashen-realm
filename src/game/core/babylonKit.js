@@ -104,6 +104,8 @@ export function hslColor3(h01, s, l) {
  * @param {number} size canvas edge in px
  */
 export function glowDotTexture(size = 16) {
+  const cached = _dotTextureCache.get(size);
+  if (cached) return cached;
   const c = document.createElement('canvas');
   c.width = size; c.height = size;
   const ctx = c.getContext('2d');
@@ -113,7 +115,33 @@ export function glowDotTexture(size = 16) {
   g.addColorStop(1, 'rgba(255,255,255,0)');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, size, size);
-  return canvasTexture(c, { alpha: true });
+  const tex = canvasTexture(c, { alpha: true });
+  tex.name = `glowDot${size}`;
+  _dotTextureCache.set(size, tex);
+  return tex;
+}
+
+/* Every particle consumer (VFX bursts, boss embers, bonfire embers,
+   atmosphere motes) painted its own copy of the same soft radial dot —
+   five-plus identical DynamicTextures, each with its own GPU upload and
+   mip chain. One cached texture per size serves them all; consumers must
+   therefore dispose their ParticleSystem with dispose(false) so the
+   shared texture survives. */
+const _dotTextureCache = new Map();
+
+/** Shared soft-dot sprite for a particle system (cached per size). */
+export function sharedDotTexture(size = 32) {
+  return glowDotTexture(size);
+}
+
+/* Anisotropic filtering is per-texture at upload time, but the tier owns
+   it (low = 1, medium = 4, high/ultra = 8): a wide ground plane at a
+   grazing angle issues one tap per anisotropy level, so on an iGPU this
+   single setting is worth more than most post passes. */
+let _maxAnisotropy = 8;
+/** Cap applied to every procedural texture created from now on. */
+export function setMaxAnisotropy(level) {
+  _maxAnisotropy = Math.max(1, Math.min(16, level | 0));
 }
 
 /* ---------------- procedural canvas textures ---------------- */
@@ -123,12 +151,12 @@ export function glowDotTexture(size = 16) {
  * @param {object} opts { uRepeat = 1, vRepeat = 1, alpha = false, anisotropic = 4 }
  */
 export function canvasTexture(canvas, opts = {}) {
-  const { uRepeat = 1, vRepeat = 1, alpha = false, anisotropic = 4 } = opts;
+  const { uRepeat = 1, vRepeat = 1, alpha = false, anisotropic = 8 } = opts;
   const tex = new DynamicTexture('proc', canvas, null, true);
   tex.hasAlpha = alpha;
   tex.wrapU = Texture_WRAPREPEAT;
   tex.wrapV = Texture_WRAPREPEAT;
-  tex.anisotropicFilteringLevel = anisotropic;
+  tex.anisotropicFilteringLevel = Math.min(anisotropic, _maxAnisotropy);
   tex.uScale = uRepeat;
   tex.vScale = vRepeat;
   tex.update(false); // canvas is already painted
@@ -301,7 +329,10 @@ export function instanceMatrixAt(base, i, { position, rotation, scaling }) {
   inst.rotation.set(rotation?.x ?? 0, rotation?.y ?? 0, rotation?.z ?? 0);
   inst.scaling.set(scaling?.x ?? 1, scaling?.y ?? 1, scaling?.z ?? 1);
   inst.isPickable = false;
-  inst.alwaysSelectAsActiveMesh = true;
+  // NO alwaysSelectAsActiveMesh: each instance carries its own bounding
+  // info (built from the source mesh at createInstance time), so Babylon
+  // frustum-culls them one by one. The flag used to force every scattered
+  // prop in the 660 m map into the render list every frame.
   return inst;
 }
 
@@ -351,7 +382,6 @@ export function instanceField(scene, source, spots, opts = {}) {
   source.position.set(spots[0].x, y, spots[0].z);
   source.rotation.y = spots[0].yaw ?? 0;
   source.isPickable = pickable;
-  source.alwaysSelectAsActiveMesh = true;
   for (let i = 0; i < spots.length; i += 1) {
     const inst = i === 0 ? source : source.createInstance('i' + i);
     const p = spots[i];
@@ -360,7 +390,6 @@ export function instanceField(scene, source, spots, opts = {}) {
     const j = scaleJitter ? randRange(1 - scaleJitter, 1 + scaleJitter) : 1;
     inst.scaling.set(scale[0] * j, scale[1] * j, scale[2] * j);
     inst.isPickable = pickable;
-    inst.alwaysSelectAsActiveMesh = true;
     if (tints && tints[i] != null) {
       let m = inst.material;
       if (m && !inst._tintCloned) { m = m.clone('tint' + i); inst.material = m; inst._tintCloned = true; }

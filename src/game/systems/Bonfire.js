@@ -15,21 +15,9 @@ import {
   Vector3,
 } from '@babylonjs/core';
 import { CONFIG } from '../config.js';
-import { standardMat, unlitMat, hexToColor3, canvasTexture, color4FromHex } from '../core/babylonKit.js';
-
-/** Tiny soft orange dot used as the ember sprite (procedural only). */
-function makeEmberTexture() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 32;
-  canvas.height = 32;
-  const ctx = canvas.getContext('2d');
-  const g = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
-  g.addColorStop(0, 'rgba(255,255,255,1)');
-  g.addColorStop(1, 'rgba(255,255,255,0)');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 32, 32);
-  return canvasTexture(canvas, { alpha: true });
-}
+import {
+  standardMat, unlitMat, hexToColor3, sharedDotTexture, color4FromHex,
+} from '../core/babylonKit.js';
 
 export class Bonfire {
   /**
@@ -145,16 +133,20 @@ export class Bonfire {
     this.group = group;
 
     this._t = Math.random() * 10;
+    this._dormant = false;
   }
 
   /**
    * Continuous ember stream tuned to the old fixed pool: rise speed
-   * 0.45..0.97 (was 0.45 + (i%5)*0.13), y respawn band 0.5..3.4,
-   * ~emberCount embers alive at once.
+   *  0.45..0.97 (was 0.45 + (i%5)*0.13), y respawn band 0.5..3.4,
+   *  ~emberCount embers alive at once.
    */
   _makeEmberSystem(emitterNode) {
     const ps = new ParticleSystem('bonfireEmbers', this.emberCount, this._scene);
-    ps.particleTexture = makeEmberTexture();
+    // Shared soft-dot sprite (babylonKit.sharedDotTexture) — the same one
+    // the VFX bursts and boss embers use, so the fire's sprite is not a
+    // second GPU upload + mip chain per bonfire.
+    ps.particleTexture = sharedDotTexture(32);
     ps.emitter = emitterNode;
     ps.color1 = color4FromHex(0xffa050, 0.9);
     ps.color2 = color4FromHex(0xffa050, 0.9);
@@ -181,7 +173,28 @@ export class Bonfire {
     this._surgeT = 1.0;
   }
 
+  /**
+   * Distance gate (graphics performance pass). A dormant fire stops its
+   * particle system, skips the flame animation and dims its light to zero.
+   * The light is dimmed by INTENSITY, never with setEnabled(): toggling a
+   * light re-sorts every mesh's light sources and marks shader defines
+   * dirty across the scene, which frozen materials would not pick up.
+   * The cairn and sword stay visible — they are static meshes.
+   */
+  setDormant(dormant) {
+    if (this._dormant === dormant) return;
+    this._dormant = dormant;
+    if (dormant) {
+      this.emberGeo.stop();
+      this.light.intensity = 0;
+    } else {
+      this.emberGeo.start();
+    }
+  }
+
   update(dt) {
+    // Dormant: no flame transforms, no light flicker, no particle sim.
+    if (this._dormant) return;
     this._t += dt;
     const t = this._t;
 
@@ -207,6 +220,12 @@ export class Bonfire {
 
     // Rising embers are simulated by the ParticleSystem (continuous loop
     // with the original rise band), so there is no per-frame morph left.
+  }
+
+  /** Free GPU buffers (the particle sprite is shared — keep it alive). */
+  dispose() {
+    this.emberGeo?.dispose(false);
+    this.emberGeo = null;
   }
 
   isNear(playerPosition) {

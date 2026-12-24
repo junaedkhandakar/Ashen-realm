@@ -543,6 +543,42 @@ export const CONFIG = {
     pixelRatioCapLow: 1.0,
     pixelRatioCapUltra: 2.0,   // 'ultra' tier only — desktop GPUs
     fogFarProps: 330,
+
+    /* ---- Culling / distance gating (graphics performance pass) ----
+       The map is ~680 m across but fog (exp2, density 0.0062) swallows
+       everything past ~200 m: at d = 150 the fog term is exp(-(0.0062·150)²)
+       ≈ 0.42, at 220 m ≈ 0.16. So anything past these radii is either
+       invisible or a sub-pixel smudge — safe to stop simulating/drawing.
+
+       entityCullDistance  — beyond this an idle husk/boss is hidden, its
+                             animation groups are stopped and update() is
+                             skipped entirely (the AI resumes from IDLE
+                             untouched, so nothing gameplay-visible changes).
+       fireActiveDistance  — beyond this a bonfire/checkpoint stops its
+                             particle system + flame animation and disables
+                             its PointLight (light slots are expensive).
+       shadowCasterDistance — GLB actors past this never enter the cascade
+                             render list.
+       propChunkSize       — edge of the square cells the instanced prop
+                             fields are split into, so off-screen cells are
+                             frustum-culled as whole batches instead of
+                             always-drawn instance lists. */
+    entityCullDistance: 190,
+    fireActiveDistance: 75,
+    shadowCasterDistance: 90,
+    propChunkSize: 60,
+
+    /* ---- Adaptive quality (graphics/adaptiveQuality.js) ----
+       Target frame rate the governor defends; the render-scale band it may
+       move inside before it gives up and steps the tier down. */
+    adaptive: {
+      targetFps: 50,
+      minRenderScale: 0.7,   // lowest render scale the governor will use
+      maxRenderScale: 1.0,
+      windowSeconds: 2,      // rolling FPS window
+      stepDownSeconds: 5,    // scale bottomed out + still slow → drop a tier
+      warmupSeconds: 8,      // no automatic changes while shaders compile
+    },
     /* Post-processing (DefaultRenderingPipeline). All knobs live here. */
     post: {
       enabled: true,
@@ -587,6 +623,15 @@ export const CONFIG = {
       depthBias: 0.0015,
       normalBias: 0.02,
       stabilization: true,    // reduce cascade shimmer while moving
+      /* Distance beyond which no shadow is drawn. The default is
+         camera.maxZ (1000) — every cascade then spans a huge slice of the
+         map and the near ones get almost no texels. 70 m keeps the cascade
+         splits tight around the fight. */
+      maxDistance: 70,
+      /* Cascade refresh rate: 1 = every frame, 2 = every other frame.
+         A half-rate cascade is invisible on a slow-moving moonlit scene and
+         halves the shadow-pass draw calls. */
+      refreshRate: 1,
     },
   },
 

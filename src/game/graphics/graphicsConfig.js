@@ -42,6 +42,9 @@ const TIERS = {
     reflections: false,
     msaa: 1,
     pixelRatioCap: CONFIG.render.pixelRatioCapLow,
+    /* Weak iGPU: trilinear is plenty and anisotropic taps are the single
+       most expensive thing a wide ground plane does per pixel. */
+    anisotropy: 1,
   },
 
   /* Medium: full ACES grade + bloom + FXAA + vignette/grain, but the
@@ -54,8 +57,17 @@ const TIERS = {
       anamorphic: false,
       grainIntensity: 0.1,
       bloomKernel: 48,
+      /* Without SSAO the contact darkening has to come from the grade, so
+         the medium tier leans a touch harder on contrast and the cold
+         shadow tint — it reads close to 'high' at a fraction of the cost. */
+      contrast: 1.22,
+      shadowsSat: 18,
+      highlightsSat: 14,
     },
-    shadows: { mapSize: 1024, cascades: 3, filteringQuality: 0 },
+    /* 3×1024 cascades redrawn every OTHER frame and cut off at 55 m:
+       the shadow pass is the second-largest GPU cost after the main pass
+       on an iGPU, and a moonlit scene is far too slow to show the lag. */
+    shadows: { mapSize: 1024, cascades: 3, filteringQuality: 0, maxDistance: 55, refreshRate: 2 },
     glow: { enabled: true, intensity: 0.45, blurKernelSize: 16 },
     ssao: null,
     godrays: null,
@@ -65,6 +77,7 @@ const TIERS = {
     reflections: true,
     msaa: 1,
     pixelRatioCap: CONFIG.render.pixelRatioCap,
+    anisotropy: 4,
   },
 
   /* High: everything. SSAO2 runs at half res (its own prepass + a
@@ -73,7 +86,7 @@ const TIERS = {
      the hardware reports as affordable. */
   high: {
     post: {},
-    shadows: { mapSize: 2048, cascades: 4, filteringQuality: 2 },
+    shadows: { mapSize: 2048, cascades: 4, filteringQuality: 2, maxDistance: 70, refreshRate: 1 },
     glow: { enabled: true, intensity: CONFIG.render.post.glowIntensity, blurKernelSize: 24 },
     ssao: {
       ssaoRatio: 0.5,       // SSAO pass at half res — the noise hides it
@@ -106,6 +119,7 @@ const TIERS = {
     reflections: true,
     msaa: 4,
     pixelRatioCap: CONFIG.render.pixelRatioCap,
+    anisotropy: 8,
   },
 
   /* Ultra: high plus the margins a desktop GPU can afford — 2× device
@@ -113,7 +127,7 @@ const TIERS = {
      atmosphere. Not meant for phones; the UI labels it as desktop. */
   ultra: {
     post: { bloomKernel: 96 },
-    shadows: { mapSize: 4096, cascades: 4, filteringQuality: 2 },
+    shadows: { mapSize: 4096, cascades: 4, filteringQuality: 2, maxDistance: 85, refreshRate: 1 },
     glow: { enabled: true, intensity: CONFIG.render.post.glowIntensity, blurKernelSize: 32 },
     ssao: {
       ssaoRatio: 0.75,
@@ -141,6 +155,7 @@ const TIERS = {
     reflections: true,
     msaa: 4,
     pixelRatioCap: CONFIG.render.pixelRatioCapUltra,
+    anisotropy: 8,
   },
 };
 
@@ -172,6 +187,7 @@ export function getGraphicsProfile(quality) {
     reflections: tier.reflections !== false,
     msaa: tier.msaa ?? 1,
     pixelRatioCap: tier.pixelRatioCap ?? CONFIG.render.pixelRatioCap,
+    anisotropy: tier.anisotropy ?? 4,
   };
 }
 

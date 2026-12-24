@@ -17,11 +17,75 @@
    night without a per-bolt PointLight (lights would push scene
    materials over maxSimultaneousLights and trigger shader
    recompiles mid-fight).
+
+   PERFORMANCE (graphics pass): a bolt used to build two spheres and
+   two materials on every cast and dispose them on impact — a hexer
+   pack in a long fight churned dozens of GPU buffers a minute. The
+   meshes are now POOLED per scene and the materials are cached per
+   colour, so casting allocates nothing and `dispose()` just parks
+   the bolt for the next caster.
    ============================================================ */
 
 import { MeshBuilder } from '@babylonjs/core';
 import { terrainHeight } from '../systems/terrain.js';
 import { standardMat, setEmissive } from '../core/babylonKit.js';
+
+/** Max simultaneous bolts before the oldest is recycled. A hexer casts
+ *  every few seconds and a bolt lives ~3 s; 12 is far above anything a
+ *  pack or Valkyr's volley can hold at once. */
+const POOL_SIZE = 12;
+
+/* One pool per scene. WeakMap so a disposed scene's bolts are collected
+   with it (the meshes themselves are freed by scene.dispose()). */
+const _pools = new WeakMap();
+
+function getPool(scene) {
+  let pool = _pools.get(scene);
+  if (pool) return pool;
+
+  const materials = new Map();   // colour hex → { core, halo }
+  const bolts = [];
+  for (let i = 0; i < POOL_SIZE; i += 1) {
+    /* ---- visuals: bright core + soft halo (one shared material each) ---- */
+    const core = MeshBuilder.CreateSphere('boltCore', { diameter: 0.3, segments: 8 }, scene);
+    core.isPickable = false;
+    const halo = MeshBuilder.CreateSphere('boltHalo', { diameter: 0.62, segments: 8 }, scene);
+    halo.isPickable = false;
+    halo.parent = core; // one transform to move
+    core.setEnabled(false);
+    bolts.push({
+      core,
+      halo,
+      live: false,
+      state: {
+        x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, t: 0, life: 0, dead: false,
+        speed: 0, turn: 0, hitRadius: 0,
+      },
+    });
+  }
+  pool = { bolts, materials };
+  _pools.set(scene, pool);
+  return pool;
+}
+
+/** Materials for a bolt colour, created once and reused by every bolt. */
+function materialsFor(scene, pool, color) {
+  let pair = pool.materials.get(color);
+  if (pair) return pair;
+
+  const coreMat = standardMat(scene, { name: 'boltCoreMat', color: 0x0a0410, unlit: false });
+  setEmissive(coreMat, color, 2.4);
+  coreMat.disableLighting = true; // emissive-only — survives night fog
+
+  const haloMat = standardMat(scene, {
+    name: 'boltHaloMat', color, alpha: 0.28, unlit: true,
+  });
+  haloMat.disableDepthWrite = true;
+
+  pair = { core: coreMat, halo: haloMat };
+  pool.materials.set(color, pair);
+  return pair;
+}
 
 /**
  * Fire a bolt. Options:
@@ -45,35 +109,43 @@ export function spawnBolt(scene, opts = {}) {
     scale = 1,
   } = opts;
 
-  /* ---- visuals: bright core + soft halo (one shared material each) ---- */
-  const core = MeshBuilder.CreateSphere('boltCore', { diameter: 0.3 * scale, segments: 8 }, scene);
-  const coreMat = standardMat(scene, { name: 'boltCoreMat', color: 0x0a0410, unlit: false });
-  setEmissive(coreMat, color, 2.4);
-  coreMat.disableLighting = true; // emissive-only — survives night fog
-  core.material = coreMat;
-  core.isPickable = false;
+  const pool = getPool(scene);
 
-  const halo = MeshBuilder.CreateSphere('boltHalo', { diameter: 0.62 * scale, segments: 8 }, scene);
-  const haloMat = standardMat(scene, {
-    name: 'boltHaloMat', color, alpha: 0.28, unlit: true,
-  });
-  haloMat.disableDepthWrite = true;
-  halo.material = haloMat;
-  halo.isPickable = false;
-  halo.parent = core; // one transform to move
+  // Free slot, else recycle the bolt that has been flying the longest.
+  let bolt = null;
+  for (let i = 0; i < pool.bolts.length; i += 1) {
+    const b = pool.bolts[i];
+    if (!b.live) { bolt = b; break; }
+    if (!bolt || b.state.t > bolt.state.t) bolt = b;
+  }
+
+  const { core, halo, state } = bolt;
+  const mats = materialsFor(scene, pool, color);
+  core.material = mats.core;
+  halo.material = mats.halo;
+  core.scaling.set(scale, scale, scale);
+  halo.scaling.set(1, 1, 1);
 
   const len = Math.hypot(dirX, dirZ) || 1;
-  const state = {
-    x, y, z,
-    vx: (dirX / len) * speed,
-    vy: 0,
-    vz: (dirZ / len) * speed,
-    t: 0,
-    life,
-    dead: false,
-  };
+  state.x = x; state.y = y; state.z = z;
+  state.vx = (dirX / len) * speed;
+  state.vy = 0;
+  state.vz = (dirZ / len) * speed;
+  state.t = 0;
+  state.life = life;
+  state.dead = false;
+  state.speed = speed;
+  state.turn = turn;
+  state.hitRadius = hitRadius;
+  // A recycled slot invalidates every wrapper still holding it: their
+  // update() reports 'dead' and their dispose() is a no-op, so an old
+  // caster can never park a bolt a newer one is flying.
+  bolt.gen = (bolt.gen || 0) + 1;
+  const gen = bolt.gen;
 
   core.position.set(x, y, z);
+  core.setEnabled(true);
+  bolt.live = true;
 
   return {
     mesh: core,
@@ -83,22 +155,22 @@ export function spawnBolt(scene, opts = {}) {
      * player: { position, radius? } — chest height derived from feet y.
      */
     update(dt, player, colliders) {
-      if (state.dead) return 'dead';
+      if (state.dead || bolt.gen !== gen) return 'dead';
       state.t += dt;
       if (state.t >= state.life) return 'dead';
 
       /* ---- homing: turn the velocity toward the player's chest,
          capped at `turn` rad/s so a well-timed roll escapes ---- */
-      if (turn > 0 && player) {
+      if (state.turn > 0 && player) {
         const tx = player.position.x - state.x;
         const tz = player.position.z - state.z;
         const ty = (player.position.y ?? 0) + 1.05 - state.y;
         const dl = Math.hypot(tx, tz) || 1;
-        const wantX = (tx / dl) * speed;
-        const wantZ = (tz / dl) * speed;
-        const wantY = Math.max(-speed * 0.5, Math.min(speed * 0.5, ty * 3));
+        const wantX = (tx / dl) * state.speed;
+        const wantZ = (tz / dl) * state.speed;
+        const wantY = Math.max(-state.speed * 0.5, Math.min(state.speed * 0.5, ty * 3));
         // Max change per frame = turn rad/s of heading ≈ turn·speed m/s
-        const maxD = turn * speed * dt;
+        const maxD = state.turn * state.speed * dt;
         const dvx = wantX - state.vx;
         const dvy = wantY - state.vy;
         const dvz = wantZ - state.vz;
@@ -148,7 +220,8 @@ export function spawnBolt(scene, opts = {}) {
         const dx = state.x - player.position.x;
         const dz = state.z - player.position.z;
         const dy = state.y - ((player.position.y ?? 0) + 0.95);
-        if (dx * dx + dz * dz <= (hitRadius + pr) * (hitRadius + pr) && Math.abs(dy) < 1.35) {
+        const reach = state.hitRadius + pr;
+        if (dx * dx + dz * dz <= reach * reach && Math.abs(dy) < 1.35) {
           state.dead = true;
           return 'hit';
         }
@@ -167,13 +240,13 @@ export function spawnBolt(scene, opts = {}) {
       return { x: state.x, y: state.y, z: state.z };
     },
 
+    /** Park the bolt back in the pool (was: dispose meshes + materials).
+     *  A wrapper whose slot was already recycled is a no-op. */
     dispose() {
+      if (bolt.gen !== gen) return;
       state.dead = true;
-      halo.parent = null; // child first, then parent — both dispose their geometry
-      halo.dispose(false, false);
-      core.dispose(false, false);
-      coreMat.dispose();
-      haloMat.dispose();
+      bolt.live = false;
+      core.setEnabled(false);
     },
   };
 }

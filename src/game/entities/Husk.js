@@ -1110,6 +1110,7 @@ export class Husk {
       // (mesh rendering checks isEnabled() up the parent chain).
       this.model.setEnabled(false);
       this.shadow.isVisible = false;
+      this._tg?.hide();
     }
   }
 
@@ -1380,7 +1381,10 @@ export class Husk {
     this.model.rotation.set(0, this.facing - Math.PI, 0); // match _syncModel (net visual = facing)
     this.model.position.set(this.position.x, 0, this.position.z);
     this.model.setEnabled(true);
-    this.shadow.isVisible = true;
+    // The blob disc is redundant while the cascaded shadows are on — the
+    // engine clears `blobShadowEnabled` then, and reset() must not undo it.
+    this.shadow.isVisible = this.blobShadowEnabled !== false;
+    this._culled = false;
     for (const m of this._mats) {
       m.opacity = m.userData.baseOpacity;
     }

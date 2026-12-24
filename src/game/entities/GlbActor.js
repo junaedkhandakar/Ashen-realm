@@ -18,6 +18,7 @@
 import {
   SceneLoader,
   TransformNode,
+  Vector3,
   Color3,
   Engine,
   Mesh,
@@ -115,6 +116,25 @@ function importAsync(url, scene) {
   return SceneLoader.ImportMeshAsync(null, rootUrl, fileName, scene ?? undefined);
 }
 
+/* ---- load notifications ----
+   Characters arrive ASYNCHRONOUSLY (procedural rig first, GLB swapped in
+   when the file lands), so anything that has to know about the final
+   meshes — the shadow-caster list, above all — cannot poll for them every
+   frame. Listeners fire once per successful actor load instead. */
+const _loadListeners = new Set();
+
+/** Subscribe to successful actor loads. Returns an unsubscribe function. */
+export function onGlbActorLoaded(listener) {
+  _loadListeners.add(listener);
+  return () => { _loadListeners.delete(listener); };
+}
+
+function notifyActorLoaded(actor) {
+  for (const fn of _loadListeners) {
+    try { fn(actor); } catch { /* a bad listener must not break loading */ }
+  }
+}
+
 /** Measure the world-space height of a loaded hierarchy. */
 function measureHeight(node) {
   try {
@@ -136,7 +156,11 @@ function measureHeight(node) {
  */
 export function loadGlbActor(url, opts = {}) {
   return importAsync(url, opts.scene)
-    .then((result) => new GlbActor(result, opts))
+    .then((result) => {
+      const actor = new GlbActor(result, opts);
+      notifyActorLoaded(actor);
+      return actor;
+    })
     .catch(() => null);
 }
 
@@ -194,7 +218,17 @@ export class GlbActor {
     this.object.getChildMeshes().forEach((mesh) => {
       mesh.castShadow = false; // ignored by Babylon; shadow renderList excludes GLBs
       mesh.receiveShadows = false;
-      mesh.alwaysSelectAsActiveMesh = true; // was frustumCulled=false
+      // FRUSTUM CULLING IS ON (it used to be disabled with
+      // alwaysSelectAsActiveMesh, which forced every character in the map
+      // through the main, shadow, glow and SSAO passes every frame). What
+      // made that necessary was the bounding info: it is measured on the
+      // bind pose, which under-covers an animated rig. Widening it once
+      // (below) keeps culling on without limbs popping out of existence
+      // mid-attack; the widened box is in the mesh's local space, so it
+      // still follows the character wherever the entity moves it.
+      mesh.alwaysSelectAsActiveMesh = false;
+      mesh.isPickable = false;   // characters are never raycast against
+      widenBoundsForAnimation(mesh);
       const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
       mats.forEach((bmat) => {
         if (!bmat || seen.has(bmat)) return;
@@ -384,4 +418,36 @@ export class GlbActor {
 // tiny local hex→Color3 (avoids circular import weight)
 function hexToColor3Local(hex) {
   return new Color3(((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255);
+}
+
+/* Bounding boxes on a rigged character are computed once, in the bind
+   pose, from the scaled hierarchy. An attack or death clip swings a limb
+   (or the whole body, when the root bone moves) outside that box, and a
+   culled-but-visible character is a far worse artifact than a slightly
+   generous bound — so pad the box outward and upward by a fraction of its
+   own size. Cheap, one-off, and it lets frustum culling stay on.
+
+   The padding is applied to the LOCAL extents of the mesh, which is what
+   BoundingInfo.update(worldMatrix) transforms every time the world matrix
+   is recomputed — so the generous box follows the character around
+   without us touching it again. */
+function widenBoundsForAnimation(mesh) {
+  try {
+    mesh.computeWorldMatrix(true);
+    mesh.refreshBoundingInfo(true, true);
+    const info = mesh.getBoundingInfo();
+    if (!info) return;
+    // getRawBoundingInfo()/reConstruct() take LOCAL-space extents; `minimum`
+    // and `maximum` are the world-space ones and must not be written to.
+    const { minimum, maximum } = info.boundingBox;
+    const sx = (maximum.x - minimum.x) * 0.35 + 0.25;
+    const sy = (maximum.y - minimum.y) * 0.35 + 0.25;
+    const sz = (maximum.z - minimum.z) * 0.35 + 0.25;
+    const min = new Vector3(minimum.x - sx, minimum.y - sy * 0.5, minimum.z - sz);
+    const max = new Vector3(maximum.x + sx, maximum.y + sy, maximum.z + sz);
+    info.reConstruct(min, max, info.boundingBox.getWorldMatrix());
+  } catch {
+    // A mesh without usable bounds keeps Babylon's default behaviour;
+    // never let a culling optimisation break loading.
+  }
 }

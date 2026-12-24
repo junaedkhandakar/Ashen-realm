@@ -324,9 +324,22 @@ export function GameSettings({ settings, onChange, onBack }) {
           </div>
         </motion.div>
 
+        <motion.label className="ash-setting ash-setting-row" {...enter(reduce, 0.58, 10)}>
+          <span>Auto Graphics</span>
+          <input
+            type="checkbox"
+            checked={settings.autoGraphics !== false}
+            onChange={(e) => set('autoGraphics', e.target.checked)}
+            aria-label="Auto graphics"
+          />
+        </motion.label>
+
         <p className="ash-setting-note">
           Ultra is desktop-only — it raises resolution, shadow detail and
           atmosphere density. On a phone, Low or Medium keeps the frame rate up.
+          Auto Graphics lowers the render resolution, then the quality tier,
+          when the frame rate stays under target; picking a tier by hand turns
+          it off.
         </p>
 
         <GameButton primary delay={0.62} onClick={onBack}>BACK</GameButton>

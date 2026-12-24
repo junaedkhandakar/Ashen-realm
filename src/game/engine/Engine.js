@@ -21,6 +21,9 @@ import {
 import { buildWorld } from './SceneBuilder.js';
 import { unlitMat, color4FromHex } from '../core/babylonKit.js';
 import { getGraphicsProfile, profileExposure } from '../graphics/graphicsConfig.js';
+import { AdaptiveQuality } from '../graphics/adaptiveQuality.js';
+import { onGlbActorLoaded } from '../entities/GlbActor.js';
+import { setMaxAnisotropy } from '../core/babylonKit.js';
 import { InputManager } from '../core/InputManager.js';
 import { AudioManager } from '../core/AudioManager.js';
 import { Player } from '../entities/Player.js';
@@ -39,7 +42,7 @@ import { TutorialSystem } from '../systems/TutorialSystem.js';
 import { AtmosphereSystem } from '../systems/AtmosphereSystem.js';
 import { separateCircles } from '../systems/collision.js';
 import { findCriticalOpening } from '../combat/criticals.js';
-import { CONFIG, PlayerState, EnemyState } from '../config.js';
+import { CONFIG, PlayerState, EnemyState, BossState } from '../config.js';
 
 export class AshenEngine {
   constructor(canvas, hooks = {}) {
@@ -50,7 +53,23 @@ export class AshenEngine {
       sensitivity: 1.0,
       invertY: false,
       quality: 'high',
+      autoGraphics: true,
     };
+
+    /* ---- Adaptive quality governor (graphics/adaptiveQuality.js) ----
+       Pure state machine: the loop feeds it frame deltas, it answers with
+       "change the render scale" / "drop a tier", and this class applies it.
+       A manual tier pick switches it off (see updateSettings). */
+    this._adaptive = new AdaptiveQuality({
+      ...CONFIG.render.adaptive,
+      tier: this.settings.quality,
+    });
+    this._adaptive.enabled = this.settings.autoGraphics !== false;
+    // Tier the governor stepped to on its own. React echoes the new
+    // settings back through updateSettings(); this lets that echo be told
+    // apart from the player picking a tier by hand.
+    this._autoTier = null;
+    this._unsubActorLoaded = null;
 
     this.engine = null;
     this.scene = null;
@@ -95,6 +114,22 @@ export class AshenEngine {
     this._rimForward = new Vector3(0, 0, 1);        // camera local +Z (world fwd)
     this._rimDirection = new Vector3(0, -0.35, 0);  // light travel: down + away
 
+    /* ---- Hot-loop scratch (update() must not allocate) ---- */
+    this._camForward = new Vector3(0, 0, 1);        // camera forward for audio
+    this._introTarget = new Vector3(0, 2.2, 0);     // boss-intro camera target
+    this._titleTarget = new Vector3(0, 1.6, 0);     // title-orbit camera target
+    this._engagedScratch = [];                      // non-idle husks, nearest first
+    this._idleScratch = [];                         // idle husks (group aggro)
+    this._byPlayerDistance = (a, b) => {
+      const p = this.player.position;
+      const da = (a.position.x - p.x) ** 2 + (a.position.z - p.z) ** 2;
+      const db = (b.position.x - p.x) ** 2 + (b.position.z - p.z) ** 2;
+      return da - db;
+    };
+    this._shadowSweepT = 0;
+    this._lightSig = '';
+    this._refreezeFrames = 0;
+
     this._raf = 0;
     this._lastT = 0;
     this._disposed = false;
@@ -115,9 +150,22 @@ export class AshenEngine {
     // the live scene.
     if (this._disposed) return;
 
-    this.engine = new BabylonEngine(this.canvas, true, {
-      preserveDrawingBuffer: true,
-      stencil: true,
+    /* ---- Engine creation options (graphics performance pass) ----
+       preserveDrawingBuffer:false — nothing reads the canvas back (no
+         screenshots/toDataURL), and true forces an extra full-frame copy
+         every frame on some drivers.
+       stencil:false — no effect in the stack uses the stencil buffer
+         (no highlight/outline layer, no stencil shadows).
+       powerPreference:'high-performance' — on a dual-GPU laptop this asks
+         for the discrete GPU instead of the iGPU.
+       antialias — the canvas MSAA is decided once, here: FXAA/MSAA in the
+         post pipeline already covers medium and above, so only the tiers
+         that render without the pipeline pay for canvas AA. */
+    const tier = this.settings.quality;
+    this.engine = new BabylonEngine(this.canvas, tier === 'high' || tier === 'ultra', {
+      preserveDrawingBuffer: false,
+      stencil: false,
+      powerPreference: 'high-performance',
     });
     // ANGLE/D3D reports only 12 vertex uniform buffers, and the glTF loader
     // bumps EVERY scene material to the full 30-light count once any GLB
@@ -165,6 +213,12 @@ export class AshenEngine {
                               // 885 < 1000, so sky dome/stars/perimeter never
                               // clip from anywhere on the expanded map
     this.camera.setTarget(new Vector3(0, 1, 0));   // FreeCamera has no lookAt (TargetCamera API)
+    // Pointer-move picking: the scene has no per-move pick handlers, and
+    // every mesh in it is already isPickable=false, so the implicit pick
+    // pass on each mouse move only walked the mesh list to find nothing.
+    this.scene.skipPointerMovePicking = true;
+    this.scene.skipPointerDownPicking = true;
+    this.scene.skipPointerUpPicking = true;
     onProgress(0.85);
     await yieldPaint();
     // dispose() may have run while we were awaiting (StrictMode double-mount
@@ -479,6 +533,12 @@ export class AshenEngine {
 
     this._resize();
     this._applyGraphics(); // tiered post stack + glow + shadows + SSAO/godrays + atmosphere
+    // A GLB actor that finished loading swaps its procedural body for the
+    // rigged one — its meshes must enter the cascade render list then, not
+    // through a per-frame poll of every character root.
+    this._unsubActorLoaded = onGlbActorLoaded(() => {
+      if (this._csm) this._ensureShadowCasters();
+    });
     onProgress(1);
     await yieldPaint();
     // dispose() may have run while we were awaiting (StrictMode double-mount
@@ -490,12 +550,24 @@ export class AshenEngine {
 
   _applyQuality() {
     if (!this.engine) return;
-    // The tier owns its own resolution cap (low = 1.0, high = 1.6, ultra = 2.0).
-    const cap = getGraphicsProfile(this.settings.quality).pixelRatioCap;
-    // setHardwareScalingLevel is the inverse of Three's setPixelRatio
-    this.engine.setHardwareScalingLevel(1 / Math.min(window.devicePixelRatio || 1, cap));
+    this._applyResolution();
     // A quality change also rebuilds the post pipeline + shadows (low drops both).
     if (this.scene) this._applyGraphics();
+  }
+
+  /** Resolution only — the tier's pixel-ratio cap × the governor's render
+   *  scale. Never touches the render stack, so the governor can call it
+   *  every time it moves the scale. */
+  _applyResolution() {
+    if (!this.engine) return;
+    // The tier owns its own resolution cap (low = 1.0, high = 1.6, ultra = 2.0).
+    const cap = getGraphicsProfile(this.settings.quality).pixelRatioCap;
+    // The governor may render BELOW that cap (render scale 0.7..1.0) when
+    // the frame rate needs it; a disabled governor always renders at the cap.
+    const scale = this._adaptive?.enabled ? this._adaptive.renderScale : 1;
+    // setHardwareScalingLevel is the inverse of Three's setPixelRatio
+    const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
+    this.engine.setHardwareScalingLevel(1 / Math.max(0.1, Math.min(dpr, cap) * scale));
   }
 
   /* ---- Graphics polish: tiered post stack, glow, cascaded moon shadows ----
@@ -522,6 +594,22 @@ export class AshenEngine {
     const profile = getGraphicsProfile(this.settings.quality);
     this._graphicsProfile = profile;
     const post = profile.post;
+
+    /* ---- Anisotropy is a per-texture upload setting, so the tier has to
+       re-apply it to the textures that already exist (the world is built
+       before the tier is known). A grazing-angle ground plane issues one
+       tap per anisotropy level — on an iGPU this is worth more than most
+       post passes. */
+    setMaxAnisotropy(profile.anisotropy);
+    for (const tex of scene.textures) {
+      if (tex && 'anisotropicFilteringLevel' in tex) {
+        tex.anisotropicFilteringLevel = Math.min(tex.anisotropicFilteringLevel || 1, profile.anisotropy);
+      }
+    }
+
+    // The light/shadow set changes with the tier, so frozen materials must
+    // be thawed before the rebuild and re-frozen after it (see _freezeStatics).
+    this._unfreezeStatics();
 
     /* Post-processes execute in ATTACH order, so creation order IS the
        render order: SSAO2 attaches its cameras from its constructor, the
@@ -564,7 +652,17 @@ export class AshenEngine {
         // shadows, which is what made characters read as floating).
         const ground = scene.getMeshByName('ground');
         if (ground) ground.receiveShadows = true;
+        // Tier knobs: cascade cut-off distance and how often the shadow
+        // atlas is redrawn (medium redraws every other frame — a moonlit
+        // scene is far too slow to show the lag).
+        if (sh.maxDistance) csm.shadowMaxZ = sh.maxDistance;
+        const map = csm.getShadowMap?.();
+        if (map && sh.refreshRate) map.refreshRate = sh.refreshRate;
+        if (sh.refreshRate > 1) {
+          try { csm.autoCalcDepthBoundsRefreshRate = sh.refreshRate; } catch { /* depth reducer not built yet */ }
+        }
         this._csm = csm;
+        this._shadowSweepT = 0;
         this._ensureShadowCasters();
       }
     }
@@ -576,6 +674,85 @@ export class AshenEngine {
 
     // Ambient particle ambience follows the tier (0 on 'low').
     this._syncAtmosphere();
+
+    // Blob-shadow discs are redundant transparent draws while the cascades
+    // are on; freeze last, once every light and effect exists.
+    this._syncBlobShadows();
+    this._freezeStatics();
+  }
+
+  /** Thaw every material the world build handed over (before a rebuild). */
+  _unfreezeStatics() {
+    const mats = this.world?.staticMaterials;
+    if (!mats) return;
+    for (let i = 0; i < mats.length; i += 1) {
+      const m = mats[i];
+      if (m && m.isFrozen) m.unfreeze();
+    }
+  }
+
+  /* ---- Material freezing (graphics performance pass) ----
+     A frozen material skips its per-mesh uniform updates, which is most of
+     the CPU cost of drawing the static world. What it also skips is the
+     readiness check: isReadyForSubMesh returns early once the submesh has
+     a previously-ready effect. So if a light is enabled/disabled at
+     runtime (CommitQuest toggles its orb lights), the defines are marked
+     dirty but a frozen material never rebuilds them — it would keep the
+     OLD light set. _watchLightSet() thaws every static material for a few
+     frames whenever the enabled-light set changes, so the rebuild happens
+     and nothing renders with a stale set.
+
+     Everything else is safe: the scene resets its cached material once
+     per camera render, so each material is rebound at least once per pass
+     (fog density, light intensity and camera uniforms all reach it), and
+     the world build never changes the light SET otherwise — fires are
+     distance-gated by intensity, not by setEnabled(). */
+  _freezeStatics() {
+    const mats = this.world?.staticMaterials;
+    if (!mats) return;
+    for (let i = 0; i < mats.length; i += 1) {
+      const m = mats[i];
+      if (m && !m.isFrozen) m.freeze();
+    }
+  }
+
+  /** Cheap per-frame signature of which lights are enabled. */
+  _lightSignature() {
+    const lights = this.scene?.lights;
+    if (!lights) return '';
+    let sig = '';
+    for (let i = 0; i < lights.length; i += 1) {
+      sig += lights[i].isEnabled() ? '1' : '0';
+    }
+    return sig;
+  }
+
+  /** Thaw static materials for a few frames after the light set changed,
+   *  so their shader defines rebuild against the new set, then re-freeze. */
+  _watchLightSet() {
+    const sig = this._lightSignature();
+    if (sig !== this._lightSig) {
+      this._lightSig = sig;
+      this._unfreezeStatics();
+      this._refreezeFrames = 4;
+    } else if (this._refreezeFrames > 0) {
+      this._refreezeFrames -= 1;
+      if (this._refreezeFrames === 0) this._freezeStatics();
+    }
+  }
+
+  /** Hide the redundant blob-shadow discs while cascades are on. */
+  _syncBlobShadows() {
+    const csmOn = Boolean(this._csm);
+    const apply = (e) => {
+      if (!e || !e.shadow) return;
+      e.blobShadowEnabled = !csmOn;
+      e.shadow.isVisible = e.blobShadowEnabled;
+    };
+    apply(this.player);
+    apply(this.horse);
+    for (const h of this.husks ?? []) apply(h);
+    for (const b of [this.boss, this.boss1, this.boss2, this.boss4, this.boss5]) apply(b);
   }
 
   /** Dispose every post-process/graphics object _applyGraphics may have
@@ -755,14 +932,15 @@ export class AshenEngine {
 
   /** Characters cast shadows as their GLBs land (models swap in async).
    *  Only real Meshes enter the shadow renderList — a TransformNode there
-   *  crashes ObjectRenderer.dispose (no getMaterialForRenderPass). */
+   *  crashes ObjectRenderer.dispose (no getMaterialForRenderPass).
+   *
+   *  This used to run EVERY frame and walk every character root's child
+   *  meshes. It now runs at world build and whenever a GLB actor finishes
+   *  loading (onGlbActorLoaded), plus a slow safety sweep. */
   _ensureShadowCasters() {
     const csm = this._csm;
     if (!csm) return;
-    const roots = [];
-    if (this.player?.model) roots.push(this.player.model);
-    for (const h of this.husks ?? []) if (h.model) roots.push(h.model);
-    for (const b of [this.boss, this.boss1, this.boss2, this.boss4, this.boss5]) if (b?.model) roots.push(b.model);
+    const roots = this._casterRoots();
     for (const r of roots) {
       if (!r || typeof r.getChildMeshes !== 'function') continue;
       for (const m of r.getChildMeshes()) {
@@ -773,6 +951,44 @@ export class AshenEngine {
         if (m._inCsm === csm) continue;
         m._inCsm = csm;
         csm.addShadowCaster(m);
+      }
+    }
+  }
+
+  /** Reused scratch list of every character root that can cast shadows. */
+  _casterRoots() {
+    const roots = this._casterRootList ?? (this._casterRootList = []);
+    roots.length = 0;
+    if (this.player?.model) roots.push(this.player.model);
+    for (const h of this.husks ?? []) if (h.model) roots.push(h.model);
+    for (const b of [this.boss, this.boss1, this.boss2, this.boss4, this.boss5]) if (b?.model) roots.push(b.model);
+    return roots;
+  }
+
+  /** Distance-gate the cascade render list: a caster past shadowCasterDistance
+   *  can never land inside a cascade, so keeping it in the list only costs
+   *  the per-cascade culling walk. */
+  _pruneShadowCasters() {
+    const csm = this._csm;
+    const map = csm?.getShadowMap?.();
+    const list = map?.renderList;
+    if (!list || !list.length) return;
+    const px = this.player?.position?.x ?? 0;
+    const pz = this.player?.position?.z ?? 0;
+    const maxD = Math.min(
+      CONFIG.render.shadowCasterDistance,
+      this._graphicsProfile?.shadows?.maxDistance ?? CONFIG.render.shadowCasterDistance
+    );
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const m = list[i];
+      const p = m.getAbsolutePosition?.();
+      if (!p) continue;
+      const dx = p.x - px;
+      const dz = p.z - pz;
+      if (dx * dx + dz * dz > maxD * maxD) {
+        csm.removeShadowCaster(m, false);
+        // Clear the per-generator tag so the next sweep may re-admit it.
+        m._inCsm = null;
       }
     }
   }
@@ -790,17 +1006,53 @@ export class AshenEngine {
     const loop = (t) => {
       if (this._disposed) return;
       this._raf = requestAnimationFrame(loop);
-      const dt = Math.min((t - this._lastT) / 1000, 0.05); // clamp hitches
+      const rawDt = (t - this._lastT) / 1000;
+      const dt = Math.min(rawDt, 0.05); // clamp hitches
       this._lastT = t;
+      let sampled = false;
       if (this._hitStopT > 0) {
         // Brief impact freeze on landed hits
         this._hitStopT -= dt;
       } else if (!this.paused) {
         this.update(dt);
+        sampled = true;
       }
       this.render();
+      this._runAdaptive(rawDt, sampled);
     };
     this._raf = requestAnimationFrame(loop);
+  }
+
+  /* ---- Adaptive quality: feed the governor and apply what it decides ----
+     Only frames that actually simulated gameplay are sampled: a paused menu
+     over a frozen sim (or a hit-stop) is not a measurement of GPU load. */
+  _runAdaptive(rawDt, sampled) {
+    const gov = this._adaptive;
+    if (!gov || !this.engine) return;
+    const decision = gov.update(rawDt, sampled);
+    if (!decision) return;
+    if (decision.tierChanged) {
+      // One-way step-down. The 'graphicsSettings' event lets React persist
+      // the tier actually in use and show the toast.
+      this._autoTier = decision.tier;
+      this.settings.quality = decision.tier;
+      this._emitGraphicsSettings('auto');
+      this._applyQuality();
+      this._adaptive.reset(true);
+      return;
+    }
+    // Render-scale move inside the tier's band — no rebuild, just a resize.
+    this._applyResolution();
+  }
+
+  /** Tell the UI the engine changed graphics settings on its own (the
+   *  governor stepped a tier down, or a manual pick switched it off). */
+  _emitGraphicsSettings(reason) {
+    this.hooks.onEvent?.('graphicsSettings', {
+      quality: this.settings.quality,
+      autoGraphics: this.settings.autoGraphics !== false,
+      reason,
+    });
   }
 
   pause() {
@@ -961,12 +1213,16 @@ export class AshenEngine {
   _updateCheckpoints(dt) {
     if (!this.checkpoints?.length) return;
     let near = null;
+    const gate = CONFIG.render.fireActiveDistance;
+    const px = this.player.position.x;
+    const pz = this.player.position.z;
     for (const cp of this.checkpoints) {
+      const d = Math.hypot(px - cp.position.x, pz - cp.position.z);
+      // Distance gate: a fire the player cannot see stops its particles,
+      // flame animation and light flicker (Bonfire.setDormant). The rest
+      // hint / Y-press logic below is unchanged.
+      cp.setDormant?.(d > gate);
       cp.update(dt);
-      const d = Math.hypot(
-        this.player.position.x - cp.position.x,
-        this.player.position.z - cp.position.z
-      );
       if (d < 3.4) near = cp;
     }
     if (near) {
@@ -1348,13 +1604,15 @@ export class AshenEngine {
       // Attack tokens: only the closest few husks may commit to a swing —
       // the rest circle and wait for an opening (souls-like mob packs).
       // Big aggro pulls unlock extra tokens, up to CONFIG.husk.maxAttackers.
-      const engagedHusks = this.husks
-        .filter((h) => !h.dead && h.state !== 'idle')
-        .sort((a, b) => {
-          const da = (a.position.x - this.player.position.x) ** 2 + (a.position.z - this.player.position.z) ** 2;
-          const db = (b.position.x - this.player.position.x) ** 2 + (b.position.z - this.player.position.z) ** 2;
-          return da - db;
-        });
+      const engagedHusks = this._engagedScratch;
+      engagedHusks.length = 0;
+      for (let i = 0; i < this.husks.length; i += 1) {
+        const h = this.husks[i];
+        if (!h.dead && h.state !== EnemyState.IDLE) engagedHusks.push(h);
+      }
+      // Same nearest-first order as before; the comparator is built once
+      // (constructor) so this sort allocates no closure per frame.
+      engagedHusks.sort(this._byPlayerDistance);
       let nearbyCount = 0;
       for (const h of engagedHusks) {
         const d = Math.hypot(h.position.x - this.player.position.x, h.position.z - this.player.position.z);
@@ -1399,19 +1657,50 @@ export class AshenEngine {
       // (incl. jump height) — keeps the seat gap constant during leaps
       // instead of the horse lagging a frame behind the knight.
       if (this.horse) this.horse.update(dt, this.player);
-      for (const husk of this.husks) {
+      /* ---- Husks: distance gate, then simulate ----
+         An IDLE husk past entityCullDistance is deep inside the fog (see
+         CONFIG.render.entityCullDistance): it is hidden, its clips are
+         stopped and update() is skipped entirely. Only IDLE husks are
+         gated — anything engaged or dying keeps simulating exactly as
+         before, so perception, leashes and death fades are untouched. */
+      const cullD = CONFIG.render.entityCullDistance;
+      const cullD2 = cullD * cullD;
+      const ppx = this.player.position.x;
+      const ppz = this.player.position.z;
+      for (let i = 0; i < this.husks.length; i += 1) {
+        const husk = this.husks[i];
+        if (!husk.dead && husk.state === EnemyState.IDLE) {
+          const hx = husk.position.x - ppx;
+          const hz = husk.position.z - ppz;
+          if (hx * hx + hz * hz > cullD2) {
+            this._setEntityCulled(husk, true);
+            continue;
+          }
+        }
+        this._setEntityCulled(husk, false);
         husk.update(dt, this.player, CONFIG.player.radius);
       }
       // Group aggro: one alerted husk pulls its neighbours off their vigils
-      // (souls packs wake together, not one at a time).
+      // (souls packs wake together, not one at a time). The outer loop walks
+      // the engaged husks already gathered above and the inner loop a
+      // per-frame idle list, so only pairs that can actually be in range
+      // are tested.
       if (CONFIG.ai.huskGroupAggro > 0) {
         const gr2 = CONFIG.ai.huskGroupAggro * CONFIG.ai.huskGroupAggro;
-        for (const h of this.husks) {
-          if (h.dead || h.state === EnemyState.IDLE) continue;
+        const idle = this._idleScratch;
+        idle.length = 0;
+        for (let i = 0; i < this.husks.length; i += 1) {
+          const n = this.husks[i];
+          if (!n.dead && n.state === EnemyState.IDLE && !n.isMiniBoss) idle.push(n);
+        }
+        for (let i = 0; i < engagedHusks.length; i += 1) {
+          const h = engagedHusks[i];
+          if (h.isMiniBoss) continue;
           const hx = h.position.x;
           const hz = h.position.z;
-          for (const n of this.husks) {
-            if (n.dead || n.state !== EnemyState.IDLE || n.isMiniBoss) continue;
+          for (let j = 0; j < idle.length; j += 1) {
+            const n = idle[j];
+            if (n._alertT !== null) continue;   // already waking
             const ndx = n.position.x - hx;
             const ndz = n.position.z - hz;
             if (ndx * ndx + ndz * ndz < gr2) n.alert();
@@ -1434,15 +1723,30 @@ export class AshenEngine {
           if (bd < range && typeof b.wake === 'function') b.wake();
         }
       }
-      // GLB casters land async — sweep them into the cascade as they arrive.
-      if (this._csm) this._ensureShadowCasters();
-      // Husk ↔ husk body separation
+      // Shadow casters: GLB actors are swept in when they finish loading
+      // (onGlbActorLoaded); this slow sweep only prunes casters that walked
+      // out of cascade range and re-admits the ones that came back.
+      if (this._csm) {
+        this._shadowSweepT += dt;
+        if (this._shadowSweepT >= 0.75) {
+          this._shadowSweepT = 0;
+          this._pruneShadowCasters();
+          this._ensureShadowCasters();
+        }
+      }
+      // Husk ↔ husk body separation. The squared-distance test skips the
+      // call for every pair that is not touching — the same result as
+      // separateCircles' own early-out, without the function call.
+      const sepMin = CONFIG.husk.radius * 2;
+      const sepMin2 = sepMin * sepMin;
       for (let i = 0; i < this.husks.length; i += 1) {
+        const a = this.husks[i].position;
         for (let j = i + 1; j < this.husks.length; j += 1) {
-          separateCircles(
-            this.husks[i].position, CONFIG.husk.radius,
-            this.husks[j].position, CONFIG.husk.radius
-          );
+          const b = this.husks[j].position;
+          const sdx = b.x - a.x;
+          const sdz = b.z - a.z;
+          if (sdx * sdx + sdz * sdz >= sepMin2) continue;
+          separateCircles(a, CONFIG.husk.radius, b, CONFIG.husk.radius);
         }
       }
       // Bonfire: ambient animation + proximity rest
@@ -1479,25 +1783,25 @@ export class AshenEngine {
       }
 
       // BOSS 1: MALIKOR (Western Crypts)
-      if (this.boss1) {
+      if (this.boss1 && !this._gateBoss(this.boss1)) {
         this.boss1.update(dt, this.player, CONFIG.player.radius);
       }
 
       // BOSS 2: VALKYR (Eastern Megaliths)
-      if (this.boss2) {
+      if (this.boss2 && !this._gateBoss(this.boss2)) {
         this.boss2.update(dt, this.player, CONFIG.player.radius);
       }
 
       // BOSS 4/5: outer-belt champions (west / east)
-      if (this.boss4) {
+      if (this.boss4 && !this._gateBoss(this.boss4)) {
         this.boss4.update(dt, this.player, CONFIG.player.radius);
       }
-      if (this.boss5) {
+      if (this.boss5 && !this._gateBoss(this.boss5)) {
         this.boss5.update(dt, this.player, CONFIG.player.radius);
       }
 
       // BOSS 3: THE HOLLOW SOVEREIGN (Northern Sanctum)
-      if (this.boss) {
+      if (this.boss && !this._gateBoss(this.boss)) {
         this.boss.update(dt, this.player, CONFIG.player.radius);
         if (this.boss.dead) {
           for (const husk of this.husks) husk.calm();
@@ -1521,9 +1825,12 @@ export class AshenEngine {
       /* ==== AUDIO WIRING ==== */
       // Per-frame listener pose, auto-footsteps, reverb-zone switching,
       // low-HP tension and music heat (powers AudioManager.update).
+      // Camera forward comes from a scratch vector — getForwardRay()
+      // allocated a Ray every frame.
+      if (this.camera) this.camera.getDirectionToRef(this._rimLocalAxis, this._camForward);
       this.audio.update(dt, {
         camPos: this.camera.position,
-        camFwd: this.camera.getForwardRay().direction,
+        camFwd: this._camForward,
         playerPos: this.player.position,
         hp: this.player.health,
         maxHp: this.player.maxHealth,
@@ -1543,7 +1850,7 @@ export class AshenEngine {
           2.6 + t * 0.25,
           this.boss.position.z + Math.cos(a) * r
         );
-        this.camera.setTarget(new Vector3(this.boss.position.x, 2.2, this.boss.position.z));
+        this.camera.setTarget(this._introTarget.set(this.boss.position.x, 2.2, this.boss.position.z));
       } else {
         this.cameraRig.update(dt, this.player.position, this.settings, this.lockTarget,
           this.player.mounted ? CONFIG.horse.camLift : 0,
@@ -1560,7 +1867,7 @@ export class AshenEngine {
       7.0 + Math.sin(this._orbitT * 0.6) * 1.5,
       Math.sin(this._orbitT) * r
     );
-    this.camera.setTarget(new Vector3(0, 1.6, 0));
+    this.camera.setTarget(this._titleTarget);
   }
 
   /** ==== AUDIO WIRING ====
@@ -1582,14 +1889,114 @@ export class AshenEngine {
   render() {
     if (this.engine && this.scene && this.camera) {
       this._updateRimLight();   // camera-relative rim (zero-alloc) before draw
+      this._watchLightSet();    // thaw static mats when a light toggled
       this.scene.render();
     }
   }
 
-  updateSettings(patch = {}) {
+  /** Distance gate for a dormant champion (graphics performance pass).
+   *  A boss that has not started fighting and stands past
+   *  entityCullDistance is inside the fog: hide it, stop its clips and
+   *  skip update(). The moment it wakes (started / non-idle / the player
+   *  is near) it simulates exactly as before, and the intro trigger below
+   *  is tested against the un-gated distance. Returns true when gated. */
+  _gateBoss(b) {
+    if (b.dead || b.started) { this._setEntityCulled(b, false); return false; }
+    const st = b.state;
+    if (st !== 'idle' && st !== EnemyState.IDLE && st !== BossState.IDLE && st !== BossState.INTRO) {
+      this._setEntityCulled(b, false);
+      return false;
+    }
+    const dx = b.position.x - this.player.position.x;
+    const dz = b.position.z - this.player.position.z;
+    const cull = CONFIG.render.entityCullDistance;
+    if (dx * dx + dz * dz > cull * cull) {
+      this._setEntityCulled(b, true);
+      return true;
+    }
+    this._setEntityCulled(b, false);
+    return false;
+  }
+
+  /** Hide/show an entity's body and stop/resume its clips. Idempotent —
+   *  only the transitions do any work. */
+  _setEntityCulled(e, culled) {
+    // Treat "never gated" as not-culled: the first un-gated frame must not
+    // re-enable a corpse that finished its death fade.
+    const was = e._culled === true;
+    if (was === culled) return;
+    e._culled = culled;
+    if (culled) {
+      e.model?.setEnabled(false);
+      if (e.glb) for (const g of e.glb.animationGroups) g.pause();
+      if (e.shadow) e.shadow.isVisible = false;
+    } else {
+      e.model?.setEnabled(true);
+      if (e.glb) for (const g of e.glb.animationGroups) {
+        if (g === e.glb._current) g.play(e.glb._once ? false : true);
+      }
+      if (e.shadow) e.shadow.isVisible = e.blobShadowEnabled !== false;
+    }
+  }
+
+  /* ---- Settings ----
+     Volume / sensitivity / invertY must never touch the render stack: the
+     audit found every slider tick tearing down and rebuilding the whole
+     post pipeline. Only a real quality (or auto-graphics) change rebuilds.
+
+     @param {object} patch
+     @param {object} [opts]
+       hydrate — the persisted settings being applied at start-up. A
+       persisted tier is the player's saved state, not a fresh choice, so
+       it must NOT switch the governor off. */
+  updateSettings(patch = {}, opts = {}) {
+    const prevQuality = this.settings.quality;
+    const prevAuto = this.settings.autoGraphics;
     Object.assign(this.settings, patch);
     this.audio.applySettings(this.settings);   // ==== AUDIO WIRING ==== buses + reverb
-    this._applyQuality();
+
+    const qualityChanged = this.settings.quality !== prevQuality;
+    const autoChanged = this.settings.autoGraphics !== prevAuto;
+
+    if (autoChanged) {
+      if (this.settings.autoGraphics === false) this._adaptive.disable();
+      else {
+        this._adaptive.enabled = true;
+        this._adaptive.tier = this.settings.quality;
+        this._adaptive.renderScale = this._adaptive.cfg.maxRenderScale;
+        this._adaptive.reset(true);
+      }
+    }
+
+    if (qualityChanged) {
+      if (opts.hydrate) {
+        // Saved tier at start-up: adopt it, keep auto graphics as saved.
+        this._adaptive.tier = this.settings.quality;
+        this._applyQuality();
+        return;
+      }
+      // Picking a tier BY HAND switches the governor off: it must never
+      // override an explicit choice. (The echo of the governor's own
+      // step-down arrives with quality === _autoTier and is not a choice.)
+      if (this._autoTier !== null && this.settings.quality === this._autoTier
+        && this.settings.autoGraphics !== false) {
+        this._autoTier = null;
+      } else {
+        this._autoTier = null;
+        if (this._adaptive.enabled) {
+          this._adaptive.disable();
+          this.settings.autoGraphics = false;
+          this._emitGraphicsSettings('manual');
+        }
+      }
+      this._adaptive.tier = this.settings.quality;
+      this._applyQuality();
+      return;
+    }
+
+    // Auto-graphics toggled on its own: the tier is unchanged, so only the
+    // resolution cap / render scale moves — no rebuild.
+    if (autoChanged) this._applyResolution();
   }
 
   onResize() {
@@ -1670,6 +2077,10 @@ export class AshenEngine {
   dispose() {
     this._disposed = true;
     cancelAnimationFrame(this._raf);
+    if (this._unsubActorLoaded) {
+      this._unsubActorLoaded();
+      this._unsubActorLoaded = null;
+    }
     // Graphics stack owns RTTs bound to this scene — tear down before it
     // (post pipeline, glow, cascades, SSAO prepass, godray occlusion RTT).
     this._teardownGraphics();

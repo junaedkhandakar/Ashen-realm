@@ -309,7 +309,7 @@ export function GameSettings({ settings, onChange, onBack }) {
         <motion.div className="ash-setting ash-setting-row" {...enter(reduce, 0.54, 10)}>
           <span>Quality</span>
           <div className="ash-segmented" role="radiogroup" aria-label="Quality">
-            {['low', 'medium', 'high'].map((q) => (
+            {['low', 'medium', 'high', 'ultra'].map((q) => (
               <button
                 key={q}
                 type="button"
@@ -323,6 +323,11 @@ export function GameSettings({ settings, onChange, onBack }) {
             ))}
           </div>
         </motion.div>
+
+        <p className="ash-setting-note">
+          Ultra is desktop-only — it raises resolution, shadow detail and
+          atmosphere density. On a phone, Low or Medium keeps the frame rate up.
+        </p>
 
         <GameButton primary delay={0.62} onClick={onBack}>BACK</GameButton>
       </motion.div>

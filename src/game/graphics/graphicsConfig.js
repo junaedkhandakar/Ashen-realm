@@ -14,7 +14,7 @@
 
    The UI currently exposes 'low' and 'high' only; 'medium' is a
    complete profile so a third preset can be switched on without
-   touching this file again.
+   touching this file again. 'ultra' is the desktop-only ceiling.
 
    Everything here is read through getGraphicsProfile(quality) and
    merged OVER CONFIG.render.* — never mutated, so a quality toggle
@@ -40,6 +40,8 @@ const TIERS = {
     rimLight: false,
     zoneFog: false,
     reflections: false,
+    msaa: 1,
+    pixelRatioCap: CONFIG.render.pixelRatioCapLow,
   },
 
   /* Medium: full ACES grade + bloom + FXAA + vignette/grain, but the
@@ -61,6 +63,8 @@ const TIERS = {
     rimLight: true,
     zoneFog: true,
     reflections: true,
+    msaa: 1,
+    pixelRatioCap: CONFIG.render.pixelRatioCap,
   },
 
   /* High: everything. SSAO2 runs at half res (its own prepass + a
@@ -100,13 +104,50 @@ const TIERS = {
     rimLight: true,
     zoneFog: true,
     reflections: true,
+    msaa: 4,
+    pixelRatioCap: CONFIG.render.pixelRatioCap,
+  },
+
+  /* Ultra: high plus the margins a desktop GPU can afford — 2× device
+     pixel ratio, 4096 cascades, a wider bloom kernel and a denser
+     atmosphere. Not meant for phones; the UI labels it as desktop. */
+  ultra: {
+    post: { bloomKernel: 96 },
+    shadows: { mapSize: 4096, cascades: 4, filteringQuality: 2 },
+    glow: { enabled: true, intensity: CONFIG.render.post.glowIntensity, blurKernelSize: 32 },
+    ssao: {
+      ssaoRatio: 0.75,
+      blurRatio: 0.75,
+      radius: 1.8,
+      totalStrength: 0.9,
+      samples: 16,
+      epsilon: 0.09,
+      base: 0.2,
+      maxZ: 64,
+      bilateralSamples: 16,
+    },
+    godrays: {
+      passRatio: 0.5,
+      samples: 90,
+      exposure: 0.55,
+      weight: 0.42,
+      decay: 0.965,
+      density: 0.5,
+      sceneGain: 1.1,
+    },
+    atmosphere: { embers: 220, mist: 20 },
+    rimLight: true,
+    zoneFog: true,
+    reflections: true,
+    msaa: 4,
+    pixelRatioCap: CONFIG.render.pixelRatioCapUltra,
   },
 };
 
 /**
  * Resolve the effective graphics profile for a quality string.
  * Unknown values fall back to 'high' (the engine's own default).
- * @param {'low'|'medium'|'high'} quality
+ * @param {'low'|'medium'|'high'|'ultra'} quality
  */
 export function getGraphicsProfile(quality) {
   const tier = TIERS[quality] ?? TIERS.high;
@@ -129,6 +170,8 @@ export function getGraphicsProfile(quality) {
     rimLight: tier.rimLight !== false,
     zoneFog: tier.zoneFog !== false,
     reflections: tier.reflections !== false,
+    msaa: tier.msaa ?? 1,
+    pixelRatioCap: tier.pixelRatioCap ?? CONFIG.render.pixelRatioCap,
   };
 }
 

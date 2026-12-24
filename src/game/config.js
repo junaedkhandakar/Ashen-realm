@@ -541,6 +541,7 @@ export const CONFIG = {
   render: {
     pixelRatioCap: 1.6,
     pixelRatioCapLow: 1.0,
+    pixelRatioCapUltra: 2.0,   // 'ultra' tier only — desktop GPUs
     fogFarProps: 330,
     /* Post-processing (DefaultRenderingPipeline). All knobs live here. */
     post: {

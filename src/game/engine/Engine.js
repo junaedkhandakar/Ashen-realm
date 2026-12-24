@@ -490,9 +490,8 @@ export class AshenEngine {
 
   _applyQuality() {
     if (!this.engine) return;
-    const cap = this.settings.quality === 'low'
-      ? CONFIG.render.pixelRatioCapLow
-      : CONFIG.render.pixelRatioCap;
+    // The tier owns its own resolution cap (low = 1.0, high = 1.6, ultra = 2.0).
+    const cap = getGraphicsProfile(this.settings.quality).pixelRatioCap;
     // setHardwareScalingLevel is the inverse of Three's setPixelRatio
     this.engine.setHardwareScalingLevel(1 / Math.min(window.devicePixelRatio || 1, cap));
     // A quality change also rebuilds the post pipeline + shadows (low drops both).
@@ -657,6 +656,10 @@ export class AshenEngine {
     const scene = this.scene;
     const post = profile.post;
     const pipeline = new DefaultRenderingPipeline('post', true, scene, [this.camera]);
+    // MSAA resolves geometric edges; FXAA cleans what is left (specular
+    // shimmer, thin emissive lines). Both together read as a clean frame
+    // without the shimmer FXAA alone leaves on thin geometry.
+    pipeline.samples = profile.msaa ?? 1;
     pipeline.fxaaEnabled = post.fxaa;
     if (post.bloom) {
       pipeline.bloomEnabled = true;

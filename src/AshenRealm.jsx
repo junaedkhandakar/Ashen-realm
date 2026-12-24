@@ -23,7 +23,12 @@ import {
   GameTutorialPanel,
 } from './game/ui/GameMenus.jsx';
 import { GameHUD, GameBossBar, GameBossCard } from './game/ui/GameHUD.jsx';
-import { MobileControls, isTouchDevice } from './game/ui/MobileControls.jsx';
+import {
+  MobileControls,
+  RotateDevice,
+  isTouchDevice,
+  usePortrait,
+} from './game/ui/MobileControls.jsx';
 
 /* ---- Game-only display fonts (Cinzel + Crimson Pro).
    Kept out of the initial index.html load so the portfolio
@@ -64,6 +69,9 @@ const DEFAULT_SETTINGS = {
   quality: 'high',
 };
 
+// Graphics tiers exposed in Settings, cheapest first.
+const QUALITY_TIERS = ['low', 'medium', 'high', 'ultra'];
+
 function clampNum(v, min, max, fallback) {
   const n = Number(v);
   return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
@@ -84,6 +92,7 @@ function loadSettings() {
         reverb: clampNum(m.reverb, 0, 2, DEFAULT_SETTINGS.reverb),
         sensitivity: clampNum(m.sensitivity, 0.3, 2.5, DEFAULT_SETTINGS.sensitivity),
         invertY: Boolean(m.invertY),
+        quality: QUALITY_TIERS.includes(m.quality) ? m.quality : DEFAULT_SETTINGS.quality,
       };
     }
   } catch (e) { /* corrupted prefs — fall through */ }
@@ -138,6 +147,13 @@ const AshenRealm = ({ onLeave }) => {
   // Touch UI is on for coarse-pointer devices and switches itself on the
   // first real touch, so hybrid laptops stay on desktop until touched.
   const [touchMode, setTouchMode] = useState(isTouchDevice);
+  // Landscape is mandatory on touch devices; portrait shows a blocker.
+  const portrait = usePortrait();
+  const blocked = touchMode && portrait;
+  // Synced during render so the engine-init callback (which closes over the
+  // first render) can read the live value; the effect below owns the pause.
+  const blockedRef = useRef(false);
+  blockedRef.current = blocked;
   // Mirrors touchMode for the engine-event handler, whose effect must NOT
   // re-run on a mode change (that would tear down and rebuild the engine).
   const touchModeRef = useRef(isTouchDevice);
@@ -160,6 +176,19 @@ const AshenRealm = ({ onLeave }) => {
     window.addEventListener('touchstart', onTouch, { passive: true, once: true });
     return () => window.removeEventListener('touchstart', onTouch);
   }, [touchMode]);
+
+  /* ---- Portrait freeze: the simulation must not run behind the blocker.
+     Only resume if THIS effect paused it and the player is still in the
+     world — a pause menu or bonfire menu owns the pause state otherwise. */
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return; // not built yet — init() applies the freeze instead
+    if (blocked) {
+      engine.pause();
+    } else if (screenRef.current === 'playing') {
+      engine.resume();
+    }
+  }, [blocked]);
 
   /* ---- Document title (standalone: no router to own it) ---- */
   useEffect(() => {
@@ -279,6 +308,8 @@ const AshenRealm = ({ onLeave }) => {
         if (cancelled) return;
         engine.updateSettings(loadSettings());
         engine.start();
+        // Held upright from the first frame: freeze behind the blocker.
+        if (blockedRef.current) engine.pause();
         setScreenBoth('title');
       })
       .catch((err) => {
@@ -507,7 +538,7 @@ const AshenRealm = ({ onLeave }) => {
 
   /* ---- Render ---- */
   return (
-    <div className={`ash-realm ${touchMode ? 'ash-realm-touch' : ''}`}>
+    <div className={`ash-realm ${touchMode ? 'ash-realm-touch' : ''} ${blocked ? 'ash-realm-blocked' : ''}`}>
       <canvas
         ref={canvasRef}
         className="ash-canvas"
@@ -525,7 +556,7 @@ const AshenRealm = ({ onLeave }) => {
       {screen === 'playing' && <GameHUD hud={hud} invulnerable={invulnerable} quest={quest} />}
       {screen === 'playing' && <GameBossBar boss={boss} />}
       {screen === 'playing' && <GameBossCard card={bossCard} />}
-      {screen === 'playing' && touchMode && engineRef.current?.input && (
+      {screen === 'playing' && touchMode && !blocked && engineRef.current?.input && (
         <MobileControls input={engineRef.current.input} onPause={pauseGame} />
       )}
 
@@ -601,6 +632,9 @@ const AshenRealm = ({ onLeave }) => {
       >
         ← Exit
       </button>
+
+      {/* Last child + highest z-index: covers canvas, HUD and touch pad */}
+      {blocked && <RotateDevice />}
     </div>
   );
 };

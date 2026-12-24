@@ -468,6 +468,17 @@
   justify-content: space-between;
 }
 
+/* Explanatory line under a settings control. */
+.ash-setting-note {
+  margin: -4px 0 0;
+  max-width: 420px;
+  text-align: center;
+  font-family: var(--ash-font-body);
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: rgba(196, 204, 221, 0.72);
+}
+
 .ash-segmented {
   display: flex;
   gap: 8px;
@@ -1681,11 +1692,77 @@
   .ash-realm-touch .ash-quest { display: none; }
 }
 
-/* Portrait phones: keep both thumb zones reachable without overlap. */
-@media (max-width: 560px) and (orientation: portrait) {
-  .ash-touch-look { inset: 0; }
-  .ash-touch-stick { width: 132px; height: 132px; }
-  .ash-touch-actions { transform: scale(0.78); transform-origin: right bottom; }
-  .ash-touch-utility { flex-wrap: wrap; justify-content: flex-end; max-width: 210px; }
-  .ash-realm-touch .ash-boss-bar { top: calc(132px + env(safe-area-inset-top, 0px)); }
+/* ---------- Portrait blocker (landscape-only on touch devices) ----------
+   The game is designed for a wide frame, so an upright touch device gets
+   this full-screen cover instead of a cramped second layout. It is the
+   last child of .ash-realm and sits above every other layer, so no touch
+   reaches the canvas, HUD or pad underneath. */
+
+.ash-rotate {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px;
+  text-align: center;
+  background: radial-gradient(ellipse at center, #0a0e1a 0%, #05060a 72%);
+  pointer-events: auto;
+  touch-action: none;
+  animation: ash-fade-in 0.4s ease both;
+}
+
+.ash-rotate-card {
+  max-width: 320px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+}
+
+.ash-rotate-icon {
+  width: 92px;
+  height: 92px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* A phone outline that tips from upright to landscape, forever. */
+.ash-rotate-phone {
+  width: 38px;
+  height: 64px;
+  border: 2px solid var(--ash-accent-bright);
+  border-radius: 6px;
+  box-shadow: 0 0 18px rgba(168, 192, 255, 0.35);
+  animation: ash-rotate-tip 2.4s ease-in-out infinite;
+}
+
+@keyframes ash-rotate-tip {
+  0%, 20% { transform: rotate(0deg); }
+  55%, 80% { transform: rotate(-90deg); }
+  100% { transform: rotate(0deg); }
+}
+
+.ash-rotate-title {
+  margin: 0;
+  font-family: var(--ash-font-display);
+  font-size: 1.15rem;
+  font-weight: 600;
+  letter-spacing: 0.22em;
+  color: #e8ecf6;
+}
+
+.ash-rotate-text {
+  margin: 0;
+  font-family: var(--ash-font-body);
+  font-size: 1rem;
+  line-height: 1.5;
+  color: rgba(214, 222, 240, 0.78);
+}
+
+/* Reduced motion: hold the landscape pose instead of swinging. */
+@media (prefers-reduced-motion: reduce) {
+  .ash-rotate-phone { animation: none; transform: rotate(-90deg); }
 }

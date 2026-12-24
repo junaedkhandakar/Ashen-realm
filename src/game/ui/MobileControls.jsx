@@ -1,7 +1,7 @@
 /* ============================================================
    MobileControls — on-screen touch controls for phones/tablets.
 
-   Layout (landscape-first, still usable in portrait):
+   Layout (landscape ONLY — portrait shows the RotateDevice blocker):
      • Left thumb  — analog move stick (drag anywhere in the pad)
      • Right thumb — drag the open right side to look; buttons sit
        on top of that area and swallow their own touches
@@ -50,6 +50,52 @@ export function isTouchDevice() {
     window.matchMedia?.('(pointer: coarse)')?.matches
     || 'ontouchstart' in window
     || navigator.maxTouchPoints > 0,
+  );
+}
+
+/* The game is designed for a wide frame: stick on the left, camera drag
+   and the action arc on the right. In portrait those zones overlap, so
+   the blocker asks for a rotation instead of shipping a second layout. */
+export function isPortrait() {
+  if (typeof window === 'undefined') return false;
+  return window.innerHeight > window.innerWidth;
+}
+
+/** Tracks orientation changes and reports the current state. */
+export function usePortrait() {
+  const [portrait, setPortrait] = useState(isPortrait);
+  useEffect(() => {
+    const mq = window.matchMedia?.('(orientation: portrait)');
+    const sync = () => setPortrait(isPortrait());
+    mq?.addEventListener?.('change', sync);
+    window.addEventListener('resize', sync);
+    window.addEventListener('orientationchange', sync);
+    return () => {
+      mq?.removeEventListener?.('change', sync);
+      window.removeEventListener('resize', sync);
+      window.removeEventListener('orientationchange', sync);
+    };
+  }, []);
+  return portrait;
+}
+
+/* Full-screen cover shown while a touch device is held upright. It sits
+   above everything (game canvas, HUD, touch pad) so no input reaches the
+   simulation underneath — rotating is the only way forward. */
+export function RotateDevice() {
+  return (
+    <div className="ash-rotate" role="alertdialog" aria-labelledby="ash-rotate-title" aria-live="polite">
+      <div className="ash-rotate-card">
+        <div className="ash-rotate-icon" aria-hidden="true">
+          <span className="ash-rotate-phone" />
+        </div>
+        <h2 id="ash-rotate-title" className="ash-rotate-title">ROTATE YOUR DEVICE</h2>
+        <p className="ash-rotate-text">
+          Ashen Realm is played in landscape. Turn your device sideways to
+          continue.
+        </p>
+      </div>
+    </div>
   );
 }
 

@@ -56,7 +56,9 @@ build sets Vite's `base` to `/<repo>/` from `GITHUB_REPOSITORY`
 ### Touch (phones / tablets)
 
 Touch devices get an on-screen pad automatically; a hybrid laptop switches to
-it on its first touch. Landscape is recommended.
+it on its first touch. **Landscape only** — holding a phone or tablet upright
+shows a "rotate your device" screen and the simulation pauses until you turn
+it sideways.
 
 | Input | Action |
 | --- | --- |
@@ -72,6 +74,20 @@ it on its first touch. Landscape is recommended.
 | `HEAL` | Drink Estus |
 | `LOCK` / `USE` / `KINDLE` / `HORSE` | Lock-on, interact, kindle checkpoint, mount |
 | `PAUSE` | Pause |
+
+## Graphics
+
+Settings → Graphics Quality offers four tiers:
+
+| Tier | What it does |
+| --- | --- |
+| `Low` | No post-processing, glow, shadows or atmosphere; 1× resolution. Built for weak GPUs. |
+| `Medium` | Full ACES grade, bloom, FXAA, grain and 3×1024 shadows. No SSAO or godrays. |
+| `High` (default) | Everything: SSAO2, volumetric moon godrays, 4×2048 cascaded shadows, 4× MSAA. |
+| `Ultra` | High plus 2× resolution, 4096 cascades, wider bloom and denser atmosphere. Desktop GPUs only. |
+
+All tuning lives in `src/game/graphics/graphicsConfig.js` (per-tier overrides)
+and `src/game/config.js` (`CONFIG.render` — the shared baseline).
 
 ## Structure
 

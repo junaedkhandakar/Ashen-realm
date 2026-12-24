@@ -1,5 +1,5 @@
 /* ============================================================
-   InputManager — keyboard + mouse controls.
+   InputManager — keyboard + mouse + touch controls.
    Controls:
      • Space: Jump (Press attack in air for Plunging Attack)
      • Shift / C: Dodge Roll (with invulnerability frames). A TAP (< 140 ms) dodges; a HOLD sprints. C is always an instant dodge.
@@ -46,6 +46,16 @@ export class InputManager {
     this.interactQueued = false;
     this.mountQueued = false;
     this.realignQueued = false;
+
+    // ---- Touch state (driven by the on-screen MobileControls overlay) ----
+    // The overlay calls these public methods directly so touch input feeds
+    // the same buffer and hold-state paths as keyboard and mouse input.
+    this.touchMove = { x: 0, z: 0 };
+    this.touchHeld = new Set();
+    // Mobile browsers synthesise mouse events after a touch. While the
+    // on-screen pad is driving input those would fire phantom attacks and
+    // camera jumps, so mouse handlers ignore events in touch mode.
+    this.touchMode = false;
 
     // Buffered gameplay actions
     this._buffered = [];
@@ -154,6 +164,7 @@ export class InputManager {
   }
 
   _handleMouseMove(e) {
+    if (this.touchMode) return;
     if (this.locked) {
       const mx = Math.max(-60, Math.min(60, e.movementX || 0));
       const my = Math.max(-60, Math.min(60, e.movementY || 0));
@@ -174,6 +185,7 @@ export class InputManager {
   }
 
   _handleMouseDown(e) {
+    if (this.touchMode) return;
     this.mouseButtons.add(e.button);
     this.isDragging = true;
     this.lastClientX = e.clientX;
@@ -201,6 +213,7 @@ export class InputManager {
   }
 
   _handleMouseUp(e) {
+    if (this.touchMode) return;
     this.mouseButtons.delete(e.button);
     if (this.mouseButtons.size === 0) {
       this.isDragging = false;
@@ -240,6 +253,45 @@ export class InputManager {
     if (last && last.type === type && now - last.t < 80) return;
     this._buffered.push({ type, t: now });
     if (this._buffered.length > 5) this._buffered.shift();
+  }
+
+  /* ===================== TOUCH INPUT API ===================== */
+
+  /** Switch the manager into touch mode (called when the pad mounts). */
+  setTouchMode(on) {
+    this.touchMode = Boolean(on);
+  }
+
+  /** Analog move stick. x/z are in [-1, 1]; z > 0 is forward. */
+  setTouchMove(x, z) {
+    this.touchMove.x = Number.isFinite(x) ? Math.max(-1, Math.min(1, x)) : 0;
+    this.touchMove.z = Number.isFinite(z) ? Math.max(-1, Math.min(1, z)) : 0;
+  }
+
+  /** Camera look from a touch drag, in screen pixels. */
+  addTouchLook(dx, dy) {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    this.mouseDX += Math.max(-60, Math.min(60, dx));
+    this.mouseDY += Math.max(-60, Math.min(60, dy));
+  }
+
+  /** Hold-style control. `name` is 'guard' | 'heavy' | 'sprint'. */
+  setTouchHold(name, down) {
+    const code = { guard: 'MouseRight', heavy: 'KeyQ', sprint: 'ShiftLeft' }[name];
+    if (!code) return;
+    if (down) this.touchHeld.add(code);
+    else this.touchHeld.delete(code);
+  }
+
+  /** Tap-style action, routed through the same queues as the keyboard. */
+  pressTouchAction(action) {
+    if (action === 'lockOn') this.lockOnQueued = true;
+    else if (action === 'cycle') this.cycleQueued = Math.max(-2, Math.min(2, this.cycleQueued + 1));
+    else if (action === 'checkpoint') this.checkpointQueued = true;
+    else if (action === 'interact') this.interactQueued = true;
+    else if (action === 'mount') this.mountQueued = true;
+    else if (action === 'realign') this.realignQueued = true;
+    else this._buffer(action);
   }
 
   consumeBuffered() {
@@ -296,7 +348,7 @@ export class InputManager {
   }
 
   isGuarding() {
-    const down = this.mouseButtons.has(2) || this.keys.has('KeyG');
+    const down = this.mouseButtons.has(2) || this.keys.has('KeyG') || this.touchHeld.has('MouseRight');
     // Edge-detect the press: record WHEN guard went down so the Player can
     // anchor its parry window to the press (not to shield uptime).
     if (down && this._guardSince < 0) this._guardSince = performance.now();
@@ -319,7 +371,7 @@ export class InputManager {
   }
 
   isDown(code) {
-    return this.keys.has(code);
+    return this.keys.has(code) || this.touchHeld.has(code);
   }
 
   getAxes() {
@@ -329,6 +381,10 @@ export class InputManager {
     if (this.isDown('KeyS') || this.isDown('ArrowDown')) z -= 1;
     if (this.isDown('KeyD') || this.isDown('ArrowRight')) x += 1;
     if (this.isDown('KeyA') || this.isDown('ArrowLeft')) x -= 1;
+    // A deflected touch stick wins; a neutral one falls through to the keys.
+    if (this.touchMove.x !== 0 || this.touchMove.z !== 0) {
+      return { x: this.touchMove.x, z: this.touchMove.z };
+    }
     return { x, z };
   }
 
@@ -352,6 +408,9 @@ export class InputManager {
     this._shiftDownAt = -1;
     this._shiftDodged = false;
     this._guardSince = -1;
+    this.touchMove.x = 0;
+    this.touchMove.z = 0;
+    this.touchHeld.clear();
   }
 
   requestPointerLock() {

@@ -116,6 +116,15 @@ checkpoint sits 14 m from the ring):
 - **Lock-on (`Tab`)** with orbit camera and over-the-shoulder framing; the
   reticle turns red and spins faster while a riposte/backstab opening is live.
 
+### Touch controls
+
+On a phone or tablet the same actions appear as an on-screen pad: a left
+analog stick for movement, a drag on the right side for the camera, and
+buttons for attack, roll, guard (hold), heavy (hold to charge), weapon art,
+jump, sprint (hold), heal, lock-on, interact, kindle and mount. Every button
+feeds the same input buffer and hold-state the keyboard uses, so timing,
+parry windows, charge holds and guard breaks behave identically.
+
 ## Rest & progression
 
 - **Bonfires** restore health and Estus on proximity; press `Y` nearby to kindle

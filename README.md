@@ -17,6 +17,20 @@ npm run preview   # serve the production build
 Requirements: a WebGL-capable browser. All audio is synthesized with the Web Audio
 API — there are no audio files.
 
+## Deploy to GitHub Pages
+
+`.github/workflows/deploy.yml` runs tests, builds `dist/`, and publishes it to
+GitHub Pages on every push to `main` (and on manual dispatch).
+
+One-time setup: **Settings → Pages → Build and deployment → Source: GitHub
+Actions**. No secrets are needed — the workflow uses the built-in
+`GITHUB_TOKEN` with `pages: write` and `id-token: write`.
+
+The site is served from `https://<owner>.github.io/<repo>/`, so the workflow
+build sets Vite's `base` to `/<repo>/` from `GITHUB_REPOSITORY`
+(`vite.config.js`), and model URLs are resolved against that base at load time
+(`src/game/entities/GlbActor.js`). Local builds stay rooted at `/`.
+
 ## Controls
 
 | Input | Action |
@@ -38,6 +52,26 @@ API — there are no audio files.
 | `E` | Interact (bonfire, lore) |
 | `Y` | Kindle a nearby checkpoint |
 | `Esc` | Pause |
+
+### Touch (phones / tablets)
+
+Touch devices get an on-screen pad automatically; a hybrid laptop switches to
+it on its first touch. Landscape is recommended.
+
+| Input | Action |
+| --- | --- |
+| Left stick | Move (analog) |
+| Drag the right side | Camera |
+| `ATTACK` | Light attack (3-hit combo chain) |
+| `ROLL` | Dodge roll / backstep |
+| `GUARD` (hold) | Guard — tap on impact to parry |
+| `HEAVY` (hold) | Heavy slam / charge heavy |
+| `ART` | Weapon Art — Ashen Lunge |
+| `JUMP` | Jump / airborne plunge attack |
+| `SPRINT` (hold) | Sprint |
+| `HEAL` | Drink Estus |
+| `LOCK` / `USE` / `KINDLE` / `HORSE` | Lock-on, interact, kindle checkpoint, mount |
+| `PAUSE` | Pause |
 
 ## Structure
 

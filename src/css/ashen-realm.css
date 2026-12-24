@@ -1531,3 +1531,161 @@
     animation: none;
   }
 }
+
+/* ---------- Mobile touch controls ---------- */
+
+.ash-touch {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  pointer-events: none; /* only the controls below accept touches */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Camera drag covers the open right-hand side; buttons sit above it. */
+.ash-touch-look {
+  position: absolute;
+  inset: 0 0 0 38%;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.ash-touch-stick {
+  position: absolute;
+  left: calc(22px + env(safe-area-inset-left, 0px));
+  bottom: calc(26px + env(safe-area-inset-bottom, 0px));
+  width: 148px;
+  height: 148px;
+  border-radius: 50%;
+  pointer-events: auto;
+  touch-action: none;
+  background: radial-gradient(circle, rgba(20, 26, 44, 0.5), rgba(6, 8, 14, 0.72));
+  border: 1px solid rgba(168, 192, 255, 0.32);
+  box-shadow: inset 0 0 26px rgba(122, 152, 196, 0.12);
+}
+
+.ash-touch-stick-active {
+  border-color: rgba(168, 192, 255, 0.75);
+}
+
+.ash-touch-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 62px;
+  height: 62px;
+  margin: -31px 0 0 -31px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, rgba(214, 226, 255, 0.85), rgba(96, 116, 168, 0.72));
+  border: 1px solid rgba(232, 240, 255, 0.7);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+  will-change: transform;
+}
+
+.ash-touch-btn {
+  width: 64px;
+  height: 64px;
+  padding: 0;
+  border-radius: 50%;
+  pointer-events: auto;
+  touch-action: none;
+  font-family: var(--ash-font-display);
+  font-size: 0.56rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #e8ecf6;
+  background: rgba(10, 13, 22, 0.66);
+  border: 1px solid rgba(168, 192, 255, 0.42);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+}
+
+.ash-touch-btn-primary {
+  width: 84px;
+  height: 84px;
+  font-size: 0.64rem;
+  color: #ffffff;
+  background: rgba(40, 52, 80, 0.78);
+  border-color: rgba(168, 192, 255, 0.85);
+}
+
+.ash-touch-btn-small {
+  width: auto;
+  min-width: 58px;
+  height: 40px;
+  padding: 0 10px;
+  border-radius: 4px;
+  font-size: 0.52rem;
+}
+
+.ash-touch-btn.ash-touch-active,
+.ash-touch-btn:active {
+  background: rgba(122, 152, 196, 0.72);
+  border-color: #ffffff;
+  transform: scale(0.94);
+}
+
+/* Fixed thumb arc around the attack button. */
+.ash-touch-actions {
+  position: absolute;
+  right: calc(18px + env(safe-area-inset-right, 0px));
+  bottom: calc(22px + env(safe-area-inset-bottom, 0px));
+  width: 250px;
+  height: 220px;
+  pointer-events: none;
+}
+
+.ash-touch-actions .ash-touch-btn { position: absolute; }
+.ash-touch-attack { right: 4px; bottom: 4px; }
+.ash-touch-dodge { right: 96px; bottom: 0; }
+.ash-touch-guard { right: 84px; bottom: 72px; }
+.ash-touch-jump { right: 0; bottom: 98px; }
+.ash-touch-heavy { right: 168px; bottom: 66px; }
+.ash-touch-heal { right: 162px; bottom: 138px; }
+.ash-touch-art { right: 84px; bottom: 146px; }
+.ash-touch-sprint { right: 0; bottom: 170px; }
+
+.ash-touch-utility {
+  position: absolute;
+  top: calc(12px + env(safe-area-inset-top, 0px));
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  display: flex;
+  gap: 6px;
+  pointer-events: none;
+}
+
+/* Touch layout: vitals move out of the stick's corner, quest tracker drops
+   below the utility row, and the desktop capture hint is irrelevant. */
+.ash-realm-touch .ash-hud {
+  left: calc(16px + env(safe-area-inset-left, 0px));
+  top: calc(14px + env(safe-area-inset-top, 0px));
+  bottom: auto;
+}
+
+.ash-realm-touch .ash-bar { width: min(240px, 38vw); }
+.ash-realm-touch .ash-bar-stamina { width: min(210px, 33vw); }
+.ash-realm-touch .ash-quest { top: calc(62px + env(safe-area-inset-top, 0px)); right: 12px; }
+.ash-realm-touch .ash-boss-bar { top: calc(96px + env(safe-area-inset-top, 0px)); width: min(620px, 78vw); }
+.ash-realm-touch .ash-toast { bottom: auto; top: 24%; }
+.ash-realm-touch .ash-playing-hint { display: none; }
+.ash-realm-touch .ash-leave-portal { display: none; }
+.ash-realm-touch .ash-tutorial-hint { bottom: 48%; }
+
+/* Compact phones in landscape. */
+@media (max-height: 500px) {
+  .ash-touch-stick { width: 124px; height: 124px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+  .ash-touch-actions { transform: scale(0.82); transform-origin: right bottom; }
+  .ash-realm-touch .ash-quest { display: none; }
+}
+
+/* Portrait phones: keep both thumb zones reachable without overlap. */
+@media (max-width: 560px) and (orientation: portrait) {
+  .ash-touch-look { inset: 0; }
+  .ash-touch-stick { width: 132px; height: 132px; }
+  .ash-touch-actions { transform: scale(0.78); transform-origin: right bottom; }
+  .ash-touch-utility { flex-wrap: wrap; justify-content: flex-end; max-width: 210px; }
+  .ash-realm-touch .ash-boss-bar { top: calc(132px + env(safe-area-inset-top, 0px)); }
+}

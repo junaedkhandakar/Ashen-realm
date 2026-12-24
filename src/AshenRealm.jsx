@@ -23,6 +23,7 @@ import {
   GameTutorialPanel,
 } from './game/ui/GameMenus.jsx';
 import { GameHUD, GameBossBar, GameBossCard } from './game/ui/GameHUD.jsx';
+import { MobileControls, isTouchDevice } from './game/ui/MobileControls.jsx';
 
 /* ---- Game-only display fonts (Cinzel + Crimson Pro).
    Kept out of the initial index.html load so the portfolio
@@ -134,6 +135,13 @@ const AshenRealm = ({ onLeave }) => {
   const [menuReturn, setMenuReturn] = useState('title');
   // bonfire level-up menu snapshot (level / runes / next cost)
   const [bonfireInfo, setBonfireInfo] = useState(null);
+  // Touch UI is on for coarse-pointer devices and switches itself on the
+  // first real touch, so hybrid laptops stay on desktop until touched.
+  const [touchMode, setTouchMode] = useState(isTouchDevice);
+  // Mirrors touchMode for the engine-event handler, whose effect must NOT
+  // re-run on a mode change (that would tear down and rebuild the engine).
+  const touchModeRef = useRef(isTouchDevice);
+  touchModeRef.current = touchMode;
 
   const setScreenBoth = useCallback((next) => {
     screenRef.current = next;
@@ -144,6 +152,14 @@ const AshenRealm = ({ onLeave }) => {
   useEffect(() => {
     ensureGameFonts();
   }, []);
+
+  /* ---- First touch upgrades a hybrid device to the touch layout ---- */
+  useEffect(() => {
+    if (touchMode) return undefined;
+    const onTouch = () => setTouchMode(true);
+    window.addEventListener('touchstart', onTouch, { passive: true, once: true });
+    return () => window.removeEventListener('touchstart', onTouch);
+  }, [touchMode]);
 
   /* ---- Document title (standalone: no router to own it) ---- */
   useEffect(() => {
@@ -189,7 +205,9 @@ const AshenRealm = ({ onLeave }) => {
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToast(''), 4500);
       } else if (name === 'checkpointNear') {
-        setToast('Bonfire — press Y to kindle a checkpoint (respawn here)');
+        setToast(touchModeRef.current
+          ? 'Bonfire — tap KINDLE to set a checkpoint (respawn here)'
+          : 'Bonfire — press Y to kindle a checkpoint (respawn here)');
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         toastTimerRef.current = setTimeout(() => setToast(''), 3600);
       } else if (name === 'checkpointSet') {
@@ -379,9 +397,10 @@ const AshenRealm = ({ onLeave }) => {
     engine.audio.startAmbience();
     if (!engine.enterGame()) return; // world still streaming in
     setScreenBoth('playing');
-    // Pointer lock requires a user gesture — this click qualifies.
-    engine.input?.requestPointerLock();
-  }, [setScreenBoth]);
+    // Pointer lock requires a user gesture — this click qualifies. Touch
+    // devices have no pointer to capture; the on-screen pad drives input.
+    if (!touchMode) engine.input?.requestPointerLock();
+  }, [setScreenBoth, touchMode]);
 
   /* ---- Pause actions ---- */
   const pauseGame = useCallback(() => {
@@ -398,8 +417,8 @@ const AshenRealm = ({ onLeave }) => {
     document.activeElement?.blur?.();
     engine.resume();
     setScreenBoth('playing');
-    engine.input?.requestPointerLock();
-  }, [setScreenBoth]);
+    if (!touchMode) engine.input?.requestPointerLock();
+  }, [setScreenBoth, touchMode]);
 
   /* ---- Bonfire: level-up menu ---- */
   const leaveBonfire = useCallback(() => {
@@ -408,8 +427,8 @@ const AshenRealm = ({ onLeave }) => {
     document.activeElement?.blur?.();
     engine.resume();
     setScreenBoth('playing');
-    engine.input?.requestPointerLock();
-  }, [setScreenBoth]);
+    if (!touchMode) engine.input?.requestPointerLock();
+  }, [setScreenBoth, touchMode]);
 
   const doLevelUp = useCallback(() => {
     const engine = engineRef.current;
@@ -425,8 +444,8 @@ const AshenRealm = ({ onLeave }) => {
     setBossCard(null); // a stale intro card must not reappear on respawn
     if (!engine.enterGame()) return; // resets player, camera, and vitals
     setScreenBoth('playing');
-    engine.input?.requestPointerLock();
-  }, [setScreenBoth]);
+    if (!touchMode) engine.input?.requestPointerLock();
+  }, [setScreenBoth, touchMode]);
 
   /* ---- Victory: begin the pilgrimage again ---- */
   const restartGame = useCallback(() => {
@@ -435,8 +454,8 @@ const AshenRealm = ({ onLeave }) => {
     document.activeElement?.blur?.();
     if (!engine.enterGame({ fresh: true })) return; // New Game: wipe the save
     setScreenBoth('playing');
-    engine.input?.requestPointerLock();
-  }, [setScreenBoth]);
+    if (!touchMode) engine.input?.requestPointerLock();
+  }, [setScreenBoth, touchMode]);
 
   /* ---- Sub-menu navigation ---- */
   const openSettings = useCallback((from) => {
@@ -488,14 +507,14 @@ const AshenRealm = ({ onLeave }) => {
 
   /* ---- Render ---- */
   return (
-    <div className="ash-realm">
+    <div className={`ash-realm ${touchMode ? 'ash-realm-touch' : ''}`}>
       <canvas
         ref={canvasRef}
         className="ash-canvas"
         aria-label="The Ashen Realm — 3D game world"
         onClick={() => {
           // Capture the mouse when playing but unlocked
-          if (screenRef.current === 'playing') {
+          if (screenRef.current === 'playing' && !touchMode) {
             engineRef.current?.input?.requestPointerLock();
           }
         }}
@@ -506,6 +525,9 @@ const AshenRealm = ({ onLeave }) => {
       {screen === 'playing' && <GameHUD hud={hud} invulnerable={invulnerable} quest={quest} />}
       {screen === 'playing' && <GameBossBar boss={boss} />}
       {screen === 'playing' && <GameBossCard card={bossCard} />}
+      {screen === 'playing' && touchMode && engineRef.current?.input && (
+        <MobileControls input={engineRef.current.input} onPause={pauseGame} />
+      )}
 
       {toast && screen === 'playing' && (
         <div className="ash-toast" role="status">
@@ -527,14 +549,15 @@ const AshenRealm = ({ onLeave }) => {
       {screen === 'intro' && (
         <GameIntroCinema lines={INTRO_LINES} onDone={startGame} />
       )}
-      {screen === 'playing' && (
+      {screen === 'playing' && !touchMode && (
         <div className="ash-playing-hint" aria-hidden="true">
           <p>CLICK TO CAPTURE THE MOUSE</p>
         </div>
       )}
       {screen === 'playing' && tutorialHint && !tutorialMsg && (
         <div className="ash-tutorial-hint" role="status">
-          Press <kbd className="ash-tutorial-key">[{tutorialHint}]</kbd> to read
+          {touchMode ? 'Tap' : 'Press'}{' '}
+          <kbd className="ash-tutorial-key">[{touchMode ? 'USE' : tutorialHint}]</kbd> to read
         </div>
       )}
       {screen === 'playing' && tutorialMsg && (

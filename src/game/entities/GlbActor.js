@@ -93,7 +93,18 @@ function splitUrl(url) {
     : { rootUrl: '', fileName: url };
 }
 
+/* Asset URLs are authored root-relative ("/models/orc.glb"). A deployment
+   under a sub-path (GitHub Pages serves this repo at /Ashen-realm/) would
+   404 on them, so prefix them with Vite's build-time base. Absolute and
+   already-relative URLs are left alone. */
+function resolveAssetUrl(url) {
+  if (typeof url !== 'string' || !url.startsWith('/')) return url;
+  const base = import.meta.env?.BASE_URL || '/';
+  return base.endsWith('/') ? base + url.slice(1) : base + url;
+}
+
 function importAsync(url, scene) {
+  url = resolveAssetUrl(url);
   const { rootUrl, fileName } = splitUrl(url);
   // Pass the scene EXPLICITLY. Without it Babylon falls back to
   // EngineStore.LastCreatedScene, so whenever a second engine/scene exists
